@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: tfg_thermomix_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: thermomix
+      POSTGRES_USER: thermomix
+      POSTGRES_PASSWORD: thermomix_local_dev
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+
+volumes:
+  postgres_data:

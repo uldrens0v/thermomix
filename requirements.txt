@@ -1,5 +1,6 @@
 aiofiles==25.1.0
 aiohttp==3.13.3
+psycopg[binary]==3.3.3
 anyio==4.12.1
 cookidoo-api==0.16.0
 fastapi==0.135.1
