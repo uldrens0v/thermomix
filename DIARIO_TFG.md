@@ -1,7 +1,7 @@
 # Diario técnico del TFG — Integración Cookidoo + Alexa
 
 **Autor**: Andrés Carrero Fraile
-**Última actualización**: 2026-04-21
+**Última actualización**: 2026-04-25
 
 Este documento es la bitácora técnica del TFG. Recoge, en orden, las decisiones de arquitectura, los problemas encontrados y cómo se resolvieron, pensado como base para redactar la memoria final.
 
@@ -305,20 +305,261 @@ Para destruirlo todo:
 docker compose down -v   # borra el volumen
 ```
 
-## 9. Estado actual (2026-04-21)
+## 9. Estado actual (2026-04-25)
 
-- BD local poblada: **300 recetas, 1131 ingredientes únicos, 4489 enlaces receta↔ingrediente**.
+- BD local poblada: **300 recetas, 1131 ingredientes únicos, 4489 enlaces receta↔ingrediente** (tabla `ingredients` + `ingredient_edges` con relaciones `variant_of` / `derived_from` para el matching por tiers).
+- Catálogo de **668 lemmas canónicos** en `ingredients` tras la normalización.
 - Todo el contenido en español (0 filas portuguesas tras el filtro por `language`).
-- URLs canónicas en `cookidoo.es/es-ES/`.
 - Script de ingesta idempotente (se puede relanzar → hace `UPSERT`).
+- Skill de Alexa funcionando end-to-end en modo desarrollo: **Alexa → Lambda → ngrok → FastAPI (`alexa_server.py`) → Postgres**. Latencia observada ~165 ms por consulta.
+- Integración de **escritura** con Cookidoo: nuevo endpoint `/match-and-save-text` y nuevo intent `GuardarRecetaIntent` que añaden la mejor receta encontrada a una colección personalizada de la cuenta del usuario (`DIETA ANDRES` hardcodeada por ahora).
 
 ## 10. Próximos pasos
 
 1. **Cron diario**: programar `ingest.py` para correr cada 24 h, con descubrimiento incremental (recetas publicadas en las últimas X horas, filtrando por `publishedAt` del endpoint público de búsqueda).
-2. **Migración a AWS RDS**: crear instancia Postgres en RDS, `pg_dump/pg_restore` del volumen local, actualizar `DATABASE_URL` en Lambda.
-3. **Función SQL / endpoint** para que la Lambda consulte "dame recetas que contengan estos N ingredientes", con scoring (más ingredientes coincidentes = más puntos).
-4. **Índice `pg_trgm`** sobre `ingredients.name_normalized` cuando el catálogo supere los pocos miles de filas.
-5. **Pulir la skill Alexa** (repo aparte): parseo de ingredientes desde intents, diálogo de selección de receta, llamada a `cookidoo-api` para añadir la receta a la cuenta del usuario.
+2. **Migración a AWS** (ver `migracion.md`): RDS para la BD, reemplazar uvicorn local + ngrok por un endpoint permanente (Lambda con Mangum o ECS Fargate), mover secretos a SSM/Secrets Manager.
+3. **Multi-usuario real**: hoy las credenciales Cookidoo viven en `.env`. Para una skill abierta hay que sustituirlo por **OAuth account linking** y persistir los refresh tokens cifrados por `userId` de Alexa.
+4. **Diálogo de selección**: en lugar de guardar siempre `results[0]`, ofrecer las N mejores ("¿guardo la primera, la segunda o la tercera?") con session attributes.
+5. **Ranking por cobertura de ingredientes**: cambiar el `ORDER BY` del `_MATCH_SQL` a `matched_count DESC, score DESC` para priorizar recetas que cubran **más** ingredientes del usuario por encima de las que puntúan alto cubriendo uno solo.
+
+## 11. Capa de voz — skill Alexa end-to-end
+
+Sesión del 2026-04-24/25. El objetivo era pasar del CLI `search_recipes.py` a tener el pipeline completo accionable por voz, sin hardcoding del vocabulario culinario en el modelo de Alexa.
+
+### 11.1 Servidor HTTP de pruebas (`alexa_server.py`)
+
+Para testear la Lambda sin desplegar todavía en AWS, creé un servidor FastAPI local que expone el matching sobre HTTP y se abre a internet con **ngrok**. Alexa (skill → Lambda) hace `POST` al túnel ngrok y la Lambda recibe la respuesta JSON como si fuera una API real.
+
+Dos endpoints, iterados en dos fases:
+
+**`POST /match` — lista pre-troceada** (primera versión).
+Recibe `{"ingredients": ["pollo", "garbanzo", ...], "limit": 20}`. Envuelve directamente `match_recipes()` del `match_engine.py`. La Lambda tenía que trocear la frase del usuario antes de llamar.
+
+**`POST /match-text` — frase libre** (versión definitiva).
+Recibe `{"text": "tengo pollo garbanzos y pimiento rojo", "limit": 3}` y devuelve los lemmas reconocidos, los no reconocidos, y las recetas rankeadas. La tokenización vive en el backend (ver 11.3).
+
+La conexión a Postgres se abre una sola vez en el `lifespan` de FastAPI, y se cachea en memoria el set de lemmas conocidos (`SELECT lemma_canonical FROM ingredients`) para evitar golpear la BD en cada request.
+
+Ambos endpoints imprimen en stdout el body crudo recibido, los lemmas resueltos y las recetas devueltas — equivalente al output del CLI, útil para depurar en vivo durante una invocación desde Alexa.
+
+### 11.2 Iteración del modelo de interacción
+
+Este fue el núcleo de la decisión de diseño. Se descartaron dos aproximaciones antes de llegar a la definitiva:
+
+**Descartado: un único slot de tipo libre + split en la Lambda**.
+La primera versión de la skill tenía un intent con un slot `consulta` sin tipo específico, y la Lambda troceaba el string por `\s+y\s+|,|\s+`. Falla con ingredientes multipalabra: "caldo de pollo" se parte en tres tokens y ninguno resuelve contra el catálogo. Además, el NLU de Alexa **se come las conjunciones**: "pollo y garbanzos" llega como `"pollo garbanzos"`, así que el split por " y " tampoco separa. Observado en la prueba real:
+
+```
+raw body: {"ingredients":["pollo garbanzos","pimiento"],"limit":3}
+[trgm] 'pollo garbanzos' -> 'garbanzo'    # el trgm "salva" mapeando a garbanzo
+                                           # pero se PIERDE el pollo
+```
+
+**Descartado: slot type custom con catálogo hardcodeado**.
+Mejor desde el punto de vista NLU — Alexa reconoce cada ingrediente por separado, hace canonicalización de sinónimos en la capa de voz, y los entrega al backend ya limpios — pero obliga a **duplicar el catálogo de ingredientes en dos sitios**: la tabla `ingredients` de Postgres y el slot type `INGREDIENTE` del modelo Alexa. Cada vez que se añade un ingrediente a la BD habría que regenerar el slot type y hacer `Build Model`. La máxima *"la BD es la única fuente de verdad"* queda violada.
+
+**Adoptado: `AMAZON.SearchQuery` + tokenización en el backend**.
+`AMAZON.SearchQuery` es un slot built-in de Alexa que captura **texto libre arbitrario**, sin vocabulario cerrado. La frase entera del usuario ("tengo pollo garbanzos y pimiento rojo") viaja al backend como un único string, y es el servidor quien decide qué palabras son ingredientes reconocibles consultando su catálogo.
+
+Ventajas concretas:
+
+- Cero mantenimiento del modelo de Alexa cuando cambia la BD — añadir un ingrediente en Postgres lo hace reconocible automáticamente.
+- Resuelve multipalabra ("caldo de pollo", "pimiento rojo") porque el backend usa matching greedy que prefiere compuestos largos.
+- Desacoplamiento limpio: el NLU de Alexa se encarga del ASR (speech-to-text) y de identificar el intent; la **comprensión semántica del dominio culinario** vive íntegramente en el backend.
+
+Limitación conocida de `AMAZON.SearchQuery`: requiere *carrier words* antes del slot (`"tengo {consulta}"`, `"con {consulta}"`). No puede ser la frase entera un solo slot sin acompañamiento. No es problema en la práctica: se cubren con una decena de utterances tipo `tengo/con/recetas con/qué puedo cocinar con`.
+
+### 11.3 Tokenización greedy por n-gramas (`_greedy_ngram_match`)
+
+El corazón del `/match-text`. Algoritmo:
+
+1. Tokenizar el texto (minúsculas, sin tildes, solo letras y `ñ`).
+2. Ventana deslizante por el array de tokens. En cada posición, probar n-gramas de tamaño decreciente desde `MAX_NGRAM=5` hasta `1`.
+3. Canonicalizar cada candidato con `normalize.canonicalize()` (que ya hace singularización, preserva compuestos como "aceite de oliva", quita cortes de carne, etc.).
+4. Si el lemma resultante está en el set `known_lemmas` cargado en memoria, se acepta ese n-grama, se consumen esos tokens, se avanza.
+5. Si no hay match, el token suelto va a `not_found` salvo que sea una **stop word** (`y`, `e`, `con`, `tengo`, `hay`, `recetas`...). Importante: `"de"` **no** es stop word porque forma parte de compuestos preservados (`"caldo de pollo"`, `"aceite de oliva"`).
+
+`MAX_NGRAM=5` cubre el compuesto más largo del `COMPOUND_PRESERVE` actual: `"aceite de pepita de uva"` (5 tokens).
+
+Al preferir n-gramas más largos primero, el algoritmo absorbe los compuestos antes de caer a tokens sueltos. Ejemplo real medido:
+
+```
+text: "tengo pollo garbanzos y pimiento rojo"
+tokens: ['tengo', 'pollo', 'garbanzos', 'y', 'pimiento', 'rojo']
+→ 'tengo'          : stop word, descartado
+→ 'pollo'          : lemma conocido
+→ 'garbanzos'      : canonicalize → 'garbanzo', lemma conocido
+→ 'y'              : stop word, descartado
+→ 'pimiento rojo'  : 2-grama preferido al 1-grama 'pimiento', lemma conocido
+matched: ['pollo', 'garbanzo', 'pimiento rojo']
+not_found: []
+```
+
+Se reutiliza `match_recipes()` sobre los lemmas ya resueltos, por lo que el ranking por tiers del `match_engine.py` no cambia.
+
+### 11.4 Lambda (Node.js ESM)
+
+Código final en `ConsultarIntentHandler`: lee el slot `consulta` (la frase cruda), hace `fetch` al endpoint del backend con `AbortController` (timeout 5 s), parsea la respuesta y construye un `speak()` que diferencia tres casos:
+
+1. **Nada reconocido** (`matched.length === 0`) → "no he reconocido los ingredientes X, Y, Z".
+2. **Reconocido pero sin recetas** (`results.length === 0`) → "he reconocido X, Y, Z, pero no hay recetas".
+3. **Resultados** → lee los 3 mejores `name` + avisa al final si algún ingrediente no se entendió.
+
+Detalles concretos:
+
+- **Cabecera `ngrok-skip-browser-warning: true`**. El plan free de ngrok inyecta un HTML interstitial en peticiones de navegador; esta cabecera lo evita para tráfico de API.
+- **`AbortController` con 5 s**. Sin timeout explícito, una caída del túnel ngrok colgaría la Lambda hasta su timeout por defecto (3 s o 15 s), dando mensajes de error poco útiles.
+- **Runtime Node 18+** — `fetch` nativo solo existe desde Node 18. Configurar el runtime en la consola Lambda.
+- **SSML con `<prosody rate="85%">`** envolviendo los `speak()` para que Alexa hable algo más despacio (útil para leer nombres de receta largos).
+
+### 11.5 Incidentes durante la sesión
+
+**Slack de PowerShell con escape de comillas**. Las pruebas iniciales con `curl -d '{"ingredients":[...]}'` en PowerShell fallaron porque PowerShell interpreta `curl` como alias de `Invoke-WebRequest`, que no respeta el escape bash. Se documenta: usar `Invoke-RestMethod -Body '...'` o `curl.exe` (forzando el binario real).
+
+**Túnel ngrok apuntando al puerto equivocado**. En una fase intermedia, las peticiones a la URL pública devolvían `Cannot POST /match-text` con HTML de Express. Diagnóstico vía `http://127.0.0.1:4040/api/tunnels`: el túnel estaba forwardeando a `localhost:3000` (otro proyecto Node abandonado en esa máquina), no a `localhost:8000` (el uvicorn nuevo). Se relanzó ngrok con `ngrok http --url=<dominio-reservado> 8000`.
+
+**Dominio reservado de ngrok**. El plan free actual de ngrok permite **un subdominio estático por cuenta** (ej. `underdone-snide-onstage.ngrok-free.dev`), que se mantiene entre reinicios si se pasa con `--url=`. Sin ese flag, cada reinicio genera un subdominio nuevo, obligando a reconfigurar la URL en la Lambda. Hallazgo útil: la skill puede apuntar a un endpoint estable durante todo el desarrollo local.
+
+### 11.6 Archivos tocados o creados
+
+- `alexa_server.py` — nuevo. FastAPI con `/match`, `/match-text`, `/health`.
+- `match_engine.py`, `normalize.py` — reutilizados sin modificar. El servidor los importa.
+- Skill de Alexa (repo aparte): modelo de interacción con un solo intent `ConsultarIntent` de slot `AMAZON.SearchQuery`, y Lambda Node.js con el handler descrito.
+
+## 12. Escritura en Cookidoo — guardar recetas en la lista del usuario
+
+Sesión del 2026-04-25 (continuación). Hasta este punto la skill solo **leía** del catálogo. Siguiente hito: que la Lambda pueda **escribir** en la cuenta Cookidoo del usuario añadiendo la mejor receta encontrada a una colección personalizada concreta —`DIETA ANDRES`, hardcodeada por ahora—. Es el primer eslabón hacia el cierre del ciclo del producto: voz → matching → acción real sobre la cuenta Thermomix.
+
+### 12.1 Verificación manual del SDK (`test_cookidoo_add.py`)
+
+Antes de tocar el servidor, comprobé manualmente el flujo completo con un script aislado. Razones: (1) la API autenticada de Cookidoo es lenta y conviene aislar problemas de credenciales/red de los problemas de integración; (2) el comportamiento exacto de `cookidoo-api.add_recipes_to_custom_collection` no estaba documentado más allá del docstring del SDK.
+
+El script hace tres cosas en orden:
+
+1. Login con las credenciales del `.env` y la `SPAIN_LOCALE` ya usada en `ingest.py` (mercado `es`, idioma `es-ES`).
+2. `api.get_custom_collections()` → lista las colecciones del usuario para localizar el `id` de `DIETA ANDRES` por nombre.
+3. Si se le pasa un `recipe_id` por argumento, llama a `api.add_recipes_to_custom_collection(target.id, [rid])`.
+
+Resultado de la prueba: la cuenta tenía 10 colecciones; `DIETA ANDRES` resolvió a `id='01JRMGX1J8M8Y3WEPGK6PZQMAT'` (los IDs son ULIDs; las colecciones más antiguas usan UUIDs `xxxx-xxxx-xxxx-xxxx-xxxx`, lo cual sugiere que Vorwerk migró el formato en algún punto). Tras añadir `r119047` (Cuscús marroquí), el SDK devuelve la **colección entera con todos los chapters y recipes**, lo que sirve como confirmación de que el cambio se persistió.
+
+**Hallazgo del modelo de datos**: una colección Cookidoo es una jerarquía `Collection → chapters[] → recipes[]`. Las colecciones personales por defecto solo tienen un chapter sin nombre (`name=''`); el SDK abstrae esto suficientemente al añadir, pero hay que tenerlo presente si en el futuro se quieren capítulos múltiples.
+
+### 12.2 Diseño de la integración en el backend
+
+Tres decisiones clave:
+
+**Login perezoso con caché por proceso**. La autenticación Cookidoo cuesta ~1.5 s (OAuth + handshake). Hacerla en cada `POST /match-and-save-text` haría inutilizable la skill (Alexa corta a los 8 s). En lugar de eso, una variable de proceso en `_conn_holder` guarda la instancia `Cookidoo` + su `aiohttp.ClientSession` tras el primer login. Las siguientes llamadas reutilizan el access token cacheado.
+
+**Lock asíncrono para el login**. Si dos peticiones llegan simultáneas y la sesión todavía no está creada, ambas iniciarían un login concurrente. Un `asyncio.Lock` alrededor de la creación previene este caso clásico de thundering herd.
+
+**Re-login automático en `CookidooAuthException`**. Los tokens caducan. La función `_add_recipe_to_lista` está envuelta en un `try`/`except` que, ante `CookidooAuthException`, vacía el caché vía `_drop_cookidoo()` y reintenta una sola vez. Sin reintento ilimitado: si la segunda llamada vuelve a fallar (credenciales mal, cuenta bloqueada), propagamos el error al usuario.
+
+```python
+async def _add_recipe_to_lista(recipe_id, lista):
+    rid = recipe_id if recipe_id.startswith("r") else f"r{recipe_id}"
+
+    async def _do():
+        api = await _get_cookidoo()
+        collections = await api.get_custom_collections()
+        target = next((c for c in collections if c.name == lista), None)
+        if target is None:
+            raise RuntimeError(f"Colección '{lista}' no encontrada")
+        await api.add_recipes_to_custom_collection(target.id, [rid])
+        return {"collection_id": target.id, "collection_name": target.name, "recipe_id": rid}
+
+    try:
+        return await _do()
+    except CookidooAuthException:
+        await _drop_cookidoo()
+        return await _do()
+```
+
+### 12.3 Refactor del endpoint y el nuevo `/match-and-save-text`
+
+`/match-text` y el endpoint nuevo comparten ~80 líneas de lógica (tokenización, dedupe, llamada a `match_recipes`, construcción de respuesta). En lugar de duplicarlo, extraje una función interna `_run_match_text(req, raw, client, route) -> (response_dict, results_list)` que ambos endpoints invocan. La función devuelve el dict listo para serializar **y** la lista de `MatchResult` originales: el primer endpoint solo usa la primera salida, el segundo usa también `results[0]` para decidir qué guardar.
+
+`/match-and-save-text` añade encima de `_run_match_text`:
+
+```python
+if not results:
+    response["saved"] = None
+    response["save_error"] = "no_results"
+    return response
+
+best = results[0]
+try:
+    info_save = await _add_recipe_to_lista(best.recipe_id, LISTA_ELEGIDA)
+    response["saved"] = {
+        "recipe_id": best.recipe_id,
+        "recipe_name": best.name,
+        "collection_name": info_save["collection_name"],
+        "collection_id": info_save["collection_id"],
+    }
+    response["save_error"] = None
+except (CookidooRequestException, RuntimeError) as e:
+    response["saved"] = None
+    response["save_error"] = str(e)
+```
+
+Política de respuesta: **siempre devolver el bloque `query` y `results`** aunque el guardado falle. Así la Lambda puede comunicar al usuario "encontré X pero no pude guardar" en lugar de un genérico "error". Los campos `saved` y `save_error` son mutuamente excluyentes —uno de los dos es `null`—.
+
+### 12.4 Modelo de Alexa — nuevo intent `GuardarRecetaIntent`
+
+Mismo patrón que `ConsultarIntent`: un único slot `consulta` de tipo `AMAZON.SearchQuery` y carrier words explícitas. La diferencia está en el verbo:
+
+```json
+{
+    "name": "GuardarRecetaIntent",
+    "slots": [
+        { "name": "consulta", "type": "AMAZON.SearchQuery" }
+    ],
+    "samples": [
+        "guarda una receta con {consulta}",
+        "guárdame una receta con {consulta}",
+        "añade a la lista una receta con {consulta}",
+        "agrega una receta con {consulta}",
+        "apunta una receta con {consulta}",
+        "tengo {consulta} guarda una receta"
+    ]
+}
+```
+
+Decisión deliberada: **dos intents separados** (`Consultar` vs `Guardar`) en lugar de uno con un slot `accion`. El razonamiento es que el verbo es la señal más fuerte para el NLU y forzarlo a desambiguar entre acciones distintas con dos modelos separados produce mejor reconocimiento que un único modelo con un slot opcional.
+
+### 12.5 Lambda Node.js — refactor para reutilizar el cliente HTTP
+
+Con dos endpoints distintos, extraje la llamada `fetch` a una función `callBackend(url, consulta)` con `AbortController` (timeout 8 s, márgen de 1 s frente al timeout de Alexa). Cada handler de intent solo decide la URL y compone el `speak()` final. El nuevo handler `GuardarRecetaIntentHandler` hace:
+
+1. Lee el slot `consulta`.
+2. Llama a `callBackend(ENDPOINT_SAVE, consulta)`.
+3. Si `saved` está presente: `speak(`He guardado la receta ${recipe_name} en tu lista ${collection_name}.`)`.
+4. Si no hay `results`: `speak("No he encontrado ninguna receta con esos ingredientes")`.
+5. Si hay `results` pero `save_error`: `speak(`He encontrado recetas pero no he podido guardarlas. ${save_error}`)`.
+
+### 12.6 Plan de prueba ejecutado
+
+1. **Verificación aislada** del SDK con `test_cookidoo_add.py r119047` → 200 OK, receta visible en `cookidoo.es` dentro de `DIETA ANDRES`.
+2. **Verificación HTTP** local (PowerShell):
+   ```powershell
+   Invoke-RestMethod -Uri http://localhost:8000/match-and-save-text -Method Post `
+       -ContentType 'application/json' -Body '{"text":"tengo pollo y arroz","limit":3}'
+   ```
+   El campo `saved` confirma `{recipe_id, recipe_name, collection_name="DIETA ANDRES", collection_id}`.
+3. **Verificación end-to-end por voz** desde el simulador Alexa: *"abre mi thermomix; guarda una receta con pollo y arroz"* → respuesta sintetizada confirma el guardado y la receta aparece en la cuenta Cookidoo del usuario.
+
+### 12.7 Limitaciones conocidas y deuda técnica
+
+- **Hardcoding de `LISTA_ELEGIDA = "DIETA ANDRES"`**: deliberado y temporal. El siguiente paso natural es derivar la colección destino del usuario que invoca la skill (account linking + persistent attributes con preferencia de colección por defecto).
+- **Credenciales Cookidoo en `.env` del servidor**: hoy todos los usuarios de la skill compartirían la misma cuenta Thermomix. Solo es válido como demo para un único usuario (yo). Producción requiere OAuth account linking.
+- **Caché de sesión por proceso, no por usuario**: hoy es trivial (un solo usuario), pero al añadir multi-usuario habrá que indexar el caché por `userId` de Alexa.
+- **Re-login solo ante `CookidooAuthException`**: si el SDK lanza otra excepción —p. ej. error de red transitorio— no se reintenta. Probablemente OK porque Alexa cortará la sesión y el usuario reintentará por voz, pero conviene observar logs si aparece en producción.
+- **No hay desambiguación**: siempre se guarda `results[0]`. Si el ranking produce empates, Alexa guarda la primera arbitrariamente. La opción de diálogo de selección queda como trabajo futuro en sección 10.
+
+### 12.8 Archivos tocados o creados
+
+- `test_cookidoo_add.py` — nuevo. Script de verificación manual del SDK Cookidoo, ejecutable independientemente del servidor.
+- `alexa_server.py` — modificado. Añadidos `LISTA_ELEGIDA`, helpers `_get_cookidoo`/`_drop_cookidoo`/`_add_recipe_to_lista`, refactor común `_run_match_text`, endpoint nuevo `/match-and-save-text`.
+- Skill Alexa: modelo de interacción con `GuardarRecetaIntent` añadido; Lambda con `GuardarRecetaIntentHandler` y refactor `callBackend`.
 
 ---
 
