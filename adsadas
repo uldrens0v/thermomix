@@ -1,0 +1,80 @@
+[33mcommit 948f1789cc71edc9503e757ac6f9f1be968d91c9[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m)[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Sat Apr 25 03:13:44 2026 +0200
+
+    alexa añde las recetas al endpoint correctamente
+
+[33mcommit 20c3dc35efbbbd15bc0debf2df3f8538decc8cb8[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Apr 24 23:33:12 2026 +0200
+
+    los ingredientes ya estan universalizados (quitando las cosas como la palta = aguacate), funciona al 99% con un dataset de unas 300 recentas aprox
+
+[33mcommit 613efa1de1334a84ef968a10410b662c3b0c5b99[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 23:12:34 2026 +0100
+
+    chore: actualizar requirements.txt con versiones exactas de pip freeze
+    
+    Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+[33mcommit 9c59e52e1858066d68e9f87e12fa4dbe2d5ad83f[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 23:07:59 2026 +0100
+
+    fix: usar python -m pip para instalar en el mismo entorno de runtime
+    
+    Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+[33mcommit 1307f4eb5668ca6dc4f9ff223bf2f96439e393c3[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 23:01:12 2026 +0100
+
+    fix: corregir ruta requirements.txt en buildCommand
+    
+    Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+[33mcommit af548cae8cbe4bf726790d58f5ac7c5cc0e2320d[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 22:51:58 2026 +0100
+
+    fix: añadir buildCommand explícito para instalar requirements
+    
+    Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+[33mcommit 9fa8bf2677c4bb0cc2664e872de237f61795d88e[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 22:38:03 2026 +0100
+
+    fix: mover railway.json a raíz y corregir configuración Railway
+    
+    - railway.json movido a raíz del repo (Railway lo requiere ahí)
+    - Eliminado Procfile (deprecado con Railpack)
+    - uvicorn[standard] en requirements.txt
+    - startCommand usa python -m uvicorn para evitar PATH issues
+    
+    Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+[33mcommit 35f23d65a602e72f3dd1939203e26d9a04202a97[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 22:26:54 2026 +0100
+
+    version comptabile con movil-testing3
+
+[33mcommit 6a92a82708dabc7244205dcd38d5db1596bc6e44[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 22:24:57 2026 +0100
+
+    version comptabile con movil-testing2
+
+[33mcommit 6b8d5d6d34a59cbc2d4a86696da3c93af3c086b2[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 22:19:50 2026 +0100
+
+    version comptabile con movil-testing
+
+[33mcommit f00decbf600b787fa5da8695374f8c0f56c6d24c[m
+Author: Andrés <danimegaguay2@gmail.com>
+Date:   Fri Mar 20 14:04:39 2026 +0100
+
+    dashboard funcioando usando sesiones -> contraseña y usuario lo meto por formulario, si no, crear un .env y hardcodear el usuario y la contra para probar en el main.py

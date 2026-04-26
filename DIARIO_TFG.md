@@ -1,7 +1,7 @@
 # Diario técnico del TFG — Integración Cookidoo + Alexa
 
 **Autor**: Andrés Carrero Fraile
-**Última actualización**: 2026-04-25
+**Última actualización**: 2026-04-27
 
 Este documento es la bitácora técnica del TFG. Recoge, en orden, las decisiones de arquitectura, los problemas encontrados y cómo se resolvieron, pensado como base para redactar la memoria final.
 
@@ -305,18 +305,18 @@ Para destruirlo todo:
 docker compose down -v   # borra el volumen
 ```
 
-## 9. Estado actual (2026-04-25)
+## 9. Estado actual (2026-04-27)
 
-- BD local poblada: **300 recetas, 1131 ingredientes únicos, 4489 enlaces receta↔ingrediente** (tabla `ingredients` + `ingredient_edges` con relaciones `variant_of` / `derived_from` para el matching por tiers).
-- Catálogo de **668 lemmas canónicos** en `ingredients` tras la normalización.
-- Todo el contenido en español (0 filas portuguesas tras el filtro por `language`).
-- Script de ingesta idempotente (se puede relanzar → hace `UPSERT`).
+- BD local poblada: **2639 recetas, 1652 ingredientes únicos, 30838 enlaces receta↔ingrediente**, todas en español (filtro `language=='es'` aplicado en ingesta). 0 huérfanos en `recipe_ingredients`, 0 lemmas vacíos. Integridad referencial verificada vía `LEFT JOIN`.
+- Distribución sana: media 12.6 ingredientes/receta (min 1, max 40); sólo 23 recetas con <3 ingredientes.
+- 28 enlaces en `ingredient_edges` (`variant_of` / `derived_from`) que sostienen el ranking por tiers del matching.
+- Script de ingesta **idempotente y robusto para corridas largas** (ver §13): commits por lotes con SAVEPOINT por receta, streaming fetch→persist, reintentos con backoff, re-login automático ante token caducado, flag `--skip-existing` para no re-bajar IDs ya persistidos.
 - Skill de Alexa funcionando end-to-end en modo desarrollo: **Alexa → Lambda → ngrok → FastAPI (`alexa_server.py`) → Postgres**. Latencia observada ~165 ms por consulta.
-- Integración de **escritura** con Cookidoo: nuevo endpoint `/match-and-save-text` y nuevo intent `GuardarRecetaIntent` que añaden la mejor receta encontrada a una colección personalizada de la cuenta del usuario (`DIETA ANDRES` hardcodeada por ahora).
+- Integración de **escritura** con Cookidoo: endpoint `/match-and-save-text` + intent `GuardarRecetaIntent` que añaden la mejor receta encontrada a la colección `DIETA ANDRES` (hardcodeada por ahora).
 
 ## 10. Próximos pasos
 
-1. **Cron diario**: programar `ingest.py` para correr cada 24 h, con descubrimiento incremental (recetas publicadas en las últimas X horas, filtrando por `publishedAt` del endpoint público de búsqueda).
+1. **Cron diario incremental**: programar `ingest.py` para correr cada 24 h con descubrimiento por `publishedAt` (recetas publicadas en las últimas 48 h del endpoint público). Con `--skip-existing` y la base actual, una corrida diaria tardaría segundos. Sustituye el modo "barrer todo el catálogo" actual.
 2. **Migración a AWS** (ver `migracion.md`): RDS para la BD, reemplazar uvicorn local + ngrok por un endpoint permanente (Lambda con Mangum o ECS Fargate), mover secretos a SSM/Secrets Manager.
 3. **Multi-usuario real**: hoy las credenciales Cookidoo viven en `.env`. Para una skill abierta hay que sustituirlo por **OAuth account linking** y persistir los refresh tokens cifrados por `userId` de Alexa.
 4. **Diálogo de selección**: en lugar de guardar siempre `results[0]`, ofrecer las N mejores ("¿guardo la primera, la segunda o la tercera?") con session attributes.
@@ -560,6 +560,108 @@ Con dos endpoints distintos, extraje la llamada `fetch` a una función `callBack
 - `test_cookidoo_add.py` — nuevo. Script de verificación manual del SDK Cookidoo, ejecutable independientemente del servidor.
 - `alexa_server.py` — modificado. Añadidos `LISTA_ELEGIDA`, helpers `_get_cookidoo`/`_drop_cookidoo`/`_add_recipe_to_lista`, refactor común `_run_match_text`, endpoint nuevo `/match-and-save-text`.
 - Skill Alexa: modelo de interacción con `GuardarRecetaIntent` añadido; Lambda con `GuardarRecetaIntentHandler` y refactor `callBackend`.
+
+## 13. Ingesta robusta para corridas largas
+
+Sesión del 2026-04-27. Punto de partida: la BD tenía 2453 recetas tras una corrida previa. El objetivo era poder dejar `ingest.py` corriendo toda la noche sin riesgo de perder trabajo y, de paso, descubrir hasta dónde se podía empujar el catálogo. Lo que parecía un cambio menor (commits por lotes) destapó un hallazgo importante sobre cómo Cookidoo segmenta su contenido por mercado.
+
+### 13.1 Refactor del pipeline de ingesta
+
+Cinco cambios en `ingest.py` para que una corrida larga sea segura:
+
+**Commits por lotes**. La versión original hacía un único `conn.commit()` al final de toda la persistencia: si la corrida fallaba a las 5 h, se perdía todo lo descargado. Se reemplaza `persist(...)` por `persist_one(cur, r)` (una receta) + `persist_batch(conn, batch)` (un lote, con `commit` al final). El tamaño de lote es configurable por `--batch-size` (default 25).
+
+**SAVEPOINT por receta**. Dentro de un lote, cada receta se persiste entre `SAVEPOINT` y `RELEASE SAVEPOINT`. Si una receta concreta da error de persistencia (un ingrediente con caracteres raros, un campo que no encaja), sólo se hace `ROLLBACK TO SAVEPOINT` de esa fila y el resto del lote se commitea sin contagio. Antes, una receta podrida abortaba la transacción entera.
+
+**Streaming fetch→persist**. La versión original acumulaba TODOS los detalles en memoria antes de persistir. Reemplazada por `fetch_and_persist_streaming(...)` que abre conexión Postgres + login Cookidoo, lanza las tareas de fetch y, con `as_completed`, va volcando recetas a un buffer; cuando el buffer llega a `batch_size`, se persiste y commitea. Beneficios: (1) la BD se va llenando progresivamente —si miras `SELECT COUNT(*)` mientras corre, ves el número subir—; (2) no hay pico de RAM con 5000 dataclasses vivos.
+
+**Reintentos con backoff**. `fetch_one_detail` ahora distingue cuatro casos sobre la respuesta HTTP:
+
+- `200` → procesa normal.
+- `401` → token caducado: re-login serializado por un `asyncio.Lock` (para que múltiples 401 concurrentes no disparen N logins paralelos) y reintenta sin contar como retry "duro".
+- `429 / 5xx` → backoff exponencial con jitter (4 s · 3^attempt · [0.7, 1.3]) hasta `FETCH_MAX_RETRIES=3`.
+- otros 4xx → error definitivo, no reintenta.
+
+Crítico para corridas nocturnas: sin re-login automático, en cuanto el access token cacheado caducaba (suele rondar la hora) todas las peticiones empezaban a fallar y la corrida se desangraba en errores hasta el final.
+
+**`--skip-existing`**. Tras descubrir IDs, hace `SELECT id FROM recipes` y filtra los que ya están. Evita re-descargar lo que ya tienes —importante porque el rate limiting de Cookidoo es lo más caro del pipeline—.
+
+### 13.2 Hallazgo: el endpoint público no filtra por idioma, sólo por mercado
+
+La primera corrida nocturna (`ingest_nocturno.bat 3000 --skip-existing`) descubrió 4800 IDs, filtró los 2453 ya en BD, intentó descargar los 2347 restantes y persistió **0**. El log marcaba `pt_skip=2466`, `errors=0`. A primera vista parecía que el filtro de idioma estaba roto; investigándolo, era al revés: el filtro funciona perfectamente y todos los IDs nuevos eran efectivamente no-españoles.
+
+Sondeo manual sobre 50 IDs descubiertos vía `cookidoo.es/search/es-ES?context=recipes&query=…`:
+
+| Idioma | n  | %    |
+|--------|----|------|
+| ro     | 16 | 32 % |
+| en     |  8 | 16 % |
+| de     |  7 | 14 % |
+| pl     |  7 | 14 % |
+| **es** |  **5** | **10 %** |
+| fr     |  3 |  6 % |
+| pt     |  2 |  4 % |
+| it     |  1 |  2 % |
+| tr     |  1 |  2 % |
+
+El endpoint público "es-ES" filtra por **mercado Iberia**, no por idioma. Vorwerk agrupa Iberia + cola paneuropea de la plataforma, así que ese mercado contiene recetas publicadas en cualquier idioma — sólo que las primeras páginas de cada query, mejor rankeadas, suelen ser locales (ES). Esto contradice ligeramente la hipótesis original de la §6.3 (el problema descrito allí era PT/ES por ser un mercado regional Iberia; resulta que el rango es mucho más amplio cuando se rasca más profundo).
+
+**Implicación**: las 2453 ES iniciales representan probablemente casi todo el catálogo español alcanzable con la lista de queries genéricas (`pollo`, `pasta`, `chocolate`, …). Para descubrir ES adicionales hay que sesgar la búsqueda hacia vocabulario que sólo afloran las recetas españolas.
+
+### 13.3 Nueva lista de queries con sesgo hispano
+
+`VARIETY_QUERIES` reescrita de 30 → ~240 términos, dando peso fuerte a vocabulario hispano-específico que difícilmente pertenece al catálogo de otros mercados:
+
+- **Platos típicos**: `gazpacho`, `salmorejo`, `ajoblanco`, `pisto`, `migas`, `gachas`, `fabada`, `marmitako`, `txangurro`, `calçots`, `escalivada`, `samfaina`, `cocido`, `cocido madrileño`, `olla podrida`, `rabo de toro`, `callos a la madrileña`, `pollo al chilindrón`, `pollo en pepitoria`, `pulpo a la gallega`, `lacón con grelos`, `caldo gallego`, `ensaimada`, `crema catalana`, …
+- **Productos**: `chorizo`, `morcilla`, `jamón`, `solomillo`, `secreto`, `presa`, `panceta`, `pimentón`, `azafrán`, `ñoras`, …
+- **Pescado/marisco peninsular**: `rape`, `lubina`, `dorada`, `boquerones`, `anchoas`, `pulpo`, `mejillones`, `almejas`, `navajas`, `berberechos`, `centollo`, `nécora`, `percebes`, `chipirones`, `vieiras`, …
+- **Postres**: `torrija`, `polvorón`, `mantecado`, `turrón`, `roscón`, `pestiño`, `borrachuelo`, `tocino de cielo`, `buñuelo`, `churro`, `filloa`, `casadiella`, …
+- **Salsas y técnicas**: `mojo picón`, `salsa romesco`, `salsa vizcaína`, `sofrito`, `picada`, `escabeche`, `adobo`, `salazón`, …
+- **Regiones**: `andaluz`, `valenciano`, `catalán`, `vasco`, `gallego`, `asturiano`, `manchego`, `murciano`, `riojano`, …
+
+Y el `oversample` cambia de **×1.6 → ×4**, porque con la nueva lista esperamos ~50 % ES nuevos en lo descubierto (vs 80 % de la primera ingesta cuando el catálogo estaba vacío). El oversample se calcula a partir de `--target` y el truncamiento `details[:target]` se elimina: en streaming persistimos todos los ES que aparezcan, sin tope superior — `--target` actúa sólo como dimensionado del descubrimiento.
+
+### 13.4 Validación empírica
+
+Sondeo controlado con 10 queries hispanas en 2 páginas cada una: 178 IDs nuevos, 60 sondeados → **48 % ES** vs 10 % con queries genéricas. Confirmado el sesgo.
+
+Corrida real con `--target 100 --skip-existing`:
+
+```
+[discover] target=400 recetas, queries=243
+[discover] final: 304 IDs unicos
+[discover] skip-existing: 304 -> 304 IDs nuevos (2453 ya en BD)
+[fetch] login OK. Pipeline streaming: 304 IDs, fetch_concurrency=5, batch_size=25
+[fetch] 25/304   ok=17  pt=8   err=0  persisted=0   rate=41.1/s
+[db] commit OK: +25 recetas, +261 links
+...
+[fetch] 304/304  ok=186 pt=118 err=0  persisted=175 rate=79.6/s
+[db] commit OK: +11 recetas, +150 links
+OK: persistidas=186  ok_fetch=186  pt_skip=118  errors=0  tiempo=0.1 min
+```
+
+Ratio efectivo ES = 186/304 = **61 %**, incluso mejor que el sondeo. Commits por lotes visibles cada 25 recetas. La BD subió de 2453 → 2639. Tiempo total: 6 segundos.
+
+### 13.5 Script de arranque para corrida nocturna
+
+`ingest_nocturno.bat` envuelve la invocación con tres comodidades:
+
+1. **Verifica/arranca Postgres**: si Docker no tiene el contenedor corriendo, hace `docker compose up -d` antes de seguir.
+2. **Log con timestamp**: redirige stdout+stderr a `logs/ingest_YYYYMMDD_HHMM.log` vía PowerShell `Tee-Object`, así la consola sigue mostrando progreso en vivo y queda archivo persistente para post-mortem.
+3. **Argumento opcional de target**: `ingest_nocturno.bat` usa 3000 por defecto, `ingest_nocturno.bat 5000` lo sobreescribe.
+
+Lanza siempre con `--skip-existing --batch-size 25`. El `python -u` (unbuffered) es importante para que `Tee-Object` reciba las líneas según se generan, no en bloques al cerrar el proceso.
+
+### 13.6 Limitaciones conocidas
+
+- **Techo natural del catálogo ES**: con la lista hispana actual, la curva de descubrimiento se aplana al acercarse a ~3000–4000 recetas. No existe magia; Cookidoo no tiene infinitas recetas españolas. El primer indicador de saturación es ver `+0 nuevos` en muchas queries seguidas en la fase `[discover]`.
+- **Rate limiting de la búsqueda pública**: el endpoint `/search` no requiere login, pero pedir 240 queries × 30 páginas a ratio agresivo podría llamar la atención. La concurrencia (`DISCOVER_CONCURRENCY=3`) sigue siendo conservadora; en las pruebas no se observó throttling, pero conviene no subirla.
+- **Tareas pendientes al cortar discover**: cuando `discover_recipe_ids` alcanza el `target` y rompe el bucle, las tareas `discover_query` aún en vuelo lanzan `RuntimeError('Session is closed')` al cerrarse el `aiohttp.ClientSession`. El error es benigno (sólo aparece en logs, no afecta a los IDs ya recogidos), pero ensucia la salida. Limpiar esto requeriría cancelar las tasks explícitamente antes de salir del `async with`; queda como deuda técnica menor.
+
+### 13.7 Archivos tocados o creados
+
+- `ingest.py` — refactor profundo: `persist_one`/`persist_batch`, `fetch_and_persist_streaming`, reintentos con backoff y re-login en `fetch_one_detail`, `fetch_existing_ids`, flags `--skip-existing` y `--batch-size`, `VARIETY_QUERIES` reescrita, `oversample` de 1.6× a 4×, `MAX_PAGES_PER_QUERY` de 10 a 30, constantes `FETCH_MAX_RETRIES`/`FETCH_BACKOFF_BASE`/`PERSIST_BATCH_SIZE_DEFAULT`.
+- `ingest_nocturno.bat` — nuevo. Wrapper que comprueba Postgres, lanza `python -u ingest.py --target X --skip-existing --batch-size 25` y volca log con timestamp a `logs/`.
 
 ---
 
