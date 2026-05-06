@@ -43,9 +43,9 @@ Leer en este orden según lo que se vaya a hacer:
 - Si se añade un endpoint o intent, actualizar también la cabecera de docstring de `alexa_server.py` y el JSON del modelo de Alexa.
 - Idioma de comunicación con el usuario: **español** (con acentos). Identificadores y código en su idioma habitual.
 
-## Estado del sistema (snapshot 2026-04-27)
+## Estado del sistema (snapshot 2026-05-06)
 
-- BD: **2639 recetas, 1652 ingredientes, 30838 enlaces, 28 edges**. Todas en español, 0 huérfanos.
+- BD: **5219 recetas, 2238 ingredientes, 62601 enlaces, 28 edges**. Todas en español, 0 huérfanos.
 - Ingesta refactorizada para corridas largas: streaming fetch→persist, commits por lotes con SAVEPOINT, reintentos con backoff, re-login automático ante 401. Flags `--skip-existing` y `--batch-size`. Wrapper `ingest_nocturno.bat`. Detalles en §13 del DIARIO.
 - Hallazgo §13.2: el endpoint público `cookidoo.es/search/es-ES` filtra por mercado Iberia, NO por idioma. Trae cola paneuropea (ro/en/de/pl/fr/pt/...). `VARIETY_QUERIES` ahora sesga a vocabulario hispano-específico para aflorar recetas ES no descubiertas con queries genéricas.
 - Endpoint actual de pruebas: `https://underdone-snide-onstage.ngrok-free.dev`.
