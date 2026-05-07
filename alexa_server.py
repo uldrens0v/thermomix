@@ -11,6 +11,10 @@ Endpoints:
                            Como /match-text + añade la mejor receta a la colección
                            Cookidoo configurada en LISTA_ELEGIDA.
 
+  POST /save               {"recipe_id": "r923814"}
+                           Guarda una receta concreta (por ID) en LISTA_ELEGIDA.
+                           Usado por el flujo de diálogo multi-turno de Alexa.
+
 Arrancar:
     python alexa_server.py
     (en otra terminal)  ngrok http 8000
@@ -59,6 +63,10 @@ class MatchRequest(BaseModel):
 class MatchTextRequest(BaseModel):
     text: str
     limit: int = 20
+
+
+class SaveRequest(BaseModel):
+    recipe_id: str
 
 
 # Palabras de relleno que nunca pueden ser un ingrediente. Se descartan solo
@@ -417,6 +425,23 @@ async def match_and_save_text_endpoint(request: Request):
         response["save_error"] = str(e)
     print("=" * 72)
     return response
+
+
+@app.post("/save")
+async def save_endpoint(req: SaveRequest):
+    print()
+    print("=" * 72)
+    print(f"POST /save  recipe_id={req.recipe_id!r}")
+    print(f"  -> guardando en '{LISTA_ELEGIDA}'...")
+    try:
+        info = await _add_recipe_to_lista(req.recipe_id, LISTA_ELEGIDA)
+        print(f"  -> OK: {info}")
+        print("=" * 72)
+        return {"saved": info, "save_error": None}
+    except (CookidooRequestException, RuntimeError) as e:
+        print(f"  -> error: {e}")
+        print("=" * 72)
+        return {"saved": None, "save_error": str(e)}
 
 
 @app.get("/health")
