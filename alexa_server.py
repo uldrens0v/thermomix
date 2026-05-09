@@ -68,6 +68,7 @@ class MatchRequest(BaseModel):
 class MatchTextRequest(BaseModel):
     text: str
     limit: int = 20
+    offset: int = 0
 
 
 class SaveRequest(BaseModel):
@@ -376,7 +377,13 @@ async def _run_match_text(req: MatchTextRequest, raw: bytes, client: str, route:
         }, []
 
     conn = _conn_holder["conn"]
-    results, info = await asyncio.to_thread(match_recipes, conn, matched, req.limit)
+    offset = max(0, getattr(req, "offset", 0) or 0)
+    # Pedimos uno extra para detectar si hay siguiente pagina sin tener que
+    # contar el total real (que match_recipes no expone).
+    fetch_total = req.limit + offset + 1
+    results_all, info = await asyncio.to_thread(match_recipes, conn, matched, fetch_total)
+    has_more = len(results_all) > offset + req.limit
+    results = results_all[offset:offset + req.limit]
 
     combined_not_found = list(not_found)
     for nf in info.not_found:
@@ -396,6 +403,9 @@ async def _run_match_text(req: MatchTextRequest, raw: bytes, client: str, route:
             "not_found": combined_not_found,
             "lemmas": info.lemmas,
             "trgm_fallbacks": info.trgm_fallbacks,
+            "offset": offset,
+            "limit": req.limit,
+            "has_more": has_more,
         },
         "results": [
             {
@@ -486,6 +496,42 @@ async def save_endpoint(req: SaveRequest):
         print(f"  -> error: {e}")
         print("=" * 72)
         return {"saved": None, "save_error": str(e), "available_collections": None}
+
+
+@app.get("/recipe/{recipe_id}/ingredients")
+async def recipe_ingredients_endpoint(recipe_id: str, exclude: str = "", limit: int = 6):
+    """Devuelve los ingredientes de una receta excluyendo los lemmas indicados.
+
+    - `exclude`: CSV de lemmas canonicos a omitir (los ya mencionados por el usuario).
+    - `limit`: maximo de ingredientes en `ingredients`. El resto se cuenta en `remaining_count`.
+    """
+    excluded = {x.strip().lower() for x in exclude.split(",") if x.strip()}
+    conn: psycopg.Connection = _conn_holder["conn"]
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT i.lemma_canonical, i.name_display
+            FROM recipe_ingredients ri
+            JOIN ingredients i ON ri.ingredient_id = i.id
+            WHERE ri.recipe_id = %s
+            ORDER BY i.name_display
+            """,
+            (recipe_id,),
+        )
+        rows = cur.fetchall()
+    def _clean(name: str) -> str:
+        # Quita prefijos "de " / "del " / "de la " / "de los " / "de las "
+        return re.sub(r"^(de\s+(la\s+|los\s+|las\s+|el\s+)?|del\s+)", "", name, flags=re.IGNORECASE).strip()
+
+    filtered = [(lemma, _clean(name)) for lemma, name in rows if lemma not in excluded]
+    shown = filtered[:limit]
+    return {
+        "recipe_id": recipe_id,
+        "ingredients": [{"lemma": l, "name": n} for l, n in shown],
+        "remaining_count": max(0, len(filtered) - len(shown)),
+        "excluded_count": len(rows) - len(filtered),
+        "total": len(rows),
+    }
 
 
 @app.get("/collections")

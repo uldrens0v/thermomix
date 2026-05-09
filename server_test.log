@@ -1,0 +1,6 @@
+D:\TRABAJO_FIN_GRADO_THERMOMIX\alexa_server.py:516: DeprecationWarning: 'asyncio.WindowsSelectorEventLoopPolicy' is deprecated and slated for removal in Python 3.16
+  asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+D:\TRABAJO_FIN_GRADO_THERMOMIX\alexa_server.py:516: DeprecationWarning: 'asyncio.set_event_loop_policy' is deprecated and slated for removal in Python 3.16
+  asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+INFO:     Started server process [23936]
+INFO:     Waiting for application startup.

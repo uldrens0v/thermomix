@@ -1,0 +1,203 @@
+{
+    "interactionModel": {
+        "languageModel": {
+            "invocationName": "mi thermomix",
+            "intents": [
+                {
+                    "name": "AMAZON.CancelIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.HelpIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.StopIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.NavigateHomeIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.YesIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.NoIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.FallbackIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.RepeatIntent",
+                    "samples": []
+                },
+                {
+                    "name": "AMAZON.NextIntent",
+                    "samples": []
+                },
+                {
+                    "name": "GuardarRecetaIntent",
+                    "slots": [
+                        {
+                            "name": "consulta",
+                            "type": "AMAZON.SearchQuery"
+                        }
+                    ],
+                    "samples": [
+                        "guarda una receta con {consulta}",
+                        "guárdame una receta con {consulta}",
+                        "guarda en mi lista una receta con {consulta}",
+                        "añade a la lista una receta con {consulta}",
+                        "agrega una receta con {consulta}",
+                        "apunta una receta con {consulta}",
+                        "tengo {consulta} guarda una receta",
+                        "con {consulta} guarda una receta"
+                    ]
+                },
+                {
+                    "name": "HelloWorldIntent",
+                    "slots": [],
+                    "samples": [
+                        "hola",
+                        "como estás",
+                        "di hola mundo",
+                        "di hola",
+                        "hola mundo"
+                    ]
+                },
+                {
+                    "name": "ConsultarIntent",
+                    "slots": [
+                        {
+                            "name": "consulta",
+                            "type": "AMAZON.SearchQuery"
+                        }
+                    ],
+                    "samples": [
+                        "tengo {consulta}",
+                        "con {consulta}",
+                        "recetas con {consulta}",
+                        "receta con {consulta}",
+                        "qué puedo cocinar con {consulta}",
+                        "qué puedo hacer con {consulta}",
+                        "búscame recetas con {consulta}",
+                        "dame recetas con {consulta}",
+                        "dime recetas con {consulta}",
+                        "quiero cocinar con {consulta}"
+                    ]
+                },
+                {
+                    "name": "ElegirRecetaIntent",
+                    "slots": [
+                        {
+                            "name": "numero",
+                            "type": "OrdinalReceta"
+                        }
+                    ],
+                    "samples": [
+                        "{numero}",
+                        "la {numero}",
+                        "la número {numero}",
+                        "elijo la {numero}",
+                        "elijo {numero}",
+                        "quiero la {numero}",
+                        "quiero {numero}",
+                        "la receta {numero}",
+                        "receta {numero}",
+                        "guárdame la {numero}",
+                        "guarda la {numero}"
+                    ]
+                },
+                {
+                    "name": "ElegirColeccionIntent",
+                    "slots": [
+                        {
+                            "name": "coleccion",
+                            "type": "AMAZON.SearchQuery"
+                        }
+                    ],
+                    "samples": [
+                        "en la lista {coleccion}",
+                        "en la colección {coleccion}",
+                        "colección {coleccion}",
+                        "guárdala en {coleccion}",
+                        "en {coleccion}"
+                    ]
+                },
+                {
+                    "name": "RepetirIntent",
+                    "slots": [],
+                    "samples": [
+                        "repite",
+                        "repítelas",
+                        "repítemelas",
+                        "repite las recetas",
+                        "vuelve a leerlas",
+                        "qué recetas eran",
+                        "cuáles eran",
+                        "cuáles eran las recetas",
+                        "no las he oído bien",
+                        "vuélvelas a decir"
+                    ]
+                },
+                {
+                    "name": "SiguienteIntent",
+                    "slots": [],
+                    "samples": [
+                        "siguiente",
+                        "más",
+                        "más recetas",
+                        "dame más",
+                        "dame más recetas",
+                        "alguna otra",
+                        "muéstrame más",
+                        "enséñame más",
+                        "ninguna me convence",
+                        "no me gusta ninguna"
+                    ]
+                }
+            ],
+            "types": [
+                {
+                    "name": "OrdinalReceta",
+                    "values": [
+                        {
+                            "name": {
+                                "value": "1",
+                                "synonyms": ["primera", "primero", "uno", "una", "número uno", "número una", "uno", "1"]
+                            }
+                        },
+                        {
+                            "name": {
+                                "value": "2",
+                                "synonyms": ["segunda", "segundo", "dos", "número dos", "2"]
+                            }
+                        },
+                        {
+                            "name": {
+                                "value": "3",
+                                "synonyms": ["tercera", "tercero", "tres", "número tres", "3"]
+                            }
+                        },
+                        {
+                            "name": {
+                                "value": "4",
+                                "synonyms": ["cuarta", "cuarto", "cuatro", "número cuatro", "4"]
+                            }
+                        },
+                        {
+                            "name": {
+                                "value": "5",
+                                "synonyms": ["quinta", "quinto", "cinco", "número cinco", "5"]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+}

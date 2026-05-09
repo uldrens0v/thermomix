@@ -1,0 +1,11 @@
+En la redacción del proyecto, se deberán seguir las siguientes pautas:
+• Extensión: Entre 30 y 40 páginas (DIN-A4), sin contar anexos, ni portadas ni índices.
+• Tipo y tamaño de fuente: Times New Roman (12pt) sin sangrías.
+• Interlineado: 1,5.
+• Márgenes: superior, inferior y derecho e izquierdo 2,5 cm. Texto justificado. Si se incluyen notas,
+siempre a pie de página.
+• Cuando se incluyan graficos o tablas, se debe verificar que estén correctamente alineados y que no se
+superpongan con el texto.
+• Las paginas deben de estar numeradas.
+• El indice debe de tener una tabla de contenido con los titulos de las secciones y las paginas correspondientes.
+• Las imagenes que se vean correspondientes, se pondran en el lugar correspondiente y se explicara su contenido, pero no introduzcas imagenes, sino luego las pondre yo mismo, solo debes de poner el texto y yo luego las imagenes.
