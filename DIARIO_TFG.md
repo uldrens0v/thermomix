@@ -665,6 +665,150 @@ Lanza siempre con `--skip-existing --batch-size 25`. El `python -u` (unbuffered)
 
 ---
 
+## 14. Flujo conversacional multi-turno con selección de receta y colección
+
+Sesión del 2026-05-07. Punto de partida: el flujo era completamente one-shot — la Lambda llamaba a `/match-and-save-text`, guardaba siempre `results[0]` en la colección `"DIETA ANDRES"` hardcoded, y terminaba la sesión. La deuda técnica estaba reconocida en §10 y §12.7. Esta sección cierra esa deuda.
+
+### 14.1 Motivación y objetivo
+
+El flujo anterior tenía dos problemas estructurales:
+
+- **Sin elección de receta**: Alexa devolvía las mejores recetas pero guardaba la primera sin preguntar al usuario cuál quería.
+- **Colección fija**: la constante `LISTA_ELEGIDA = "DIETA ANDRES"` hardcodeada en el servidor hacía imposible que el usuario eligiera dónde guardar la receta.
+
+El flujo nuevo es completamente multi-turno:
+
+1. Usuario dicta ingredientes → Alexa encuentra y **lee hasta 5 recetas con su número ordinal**.
+2. Usuario elige por ordinal ("la segunda") → Alexa pregunta en qué colección guardarla.
+3. Si la colección existe (match normalizado) → Alexa guarda y confirma.
+4. Si la colección **no existe** → Alexa lista todas las colecciones del usuario y ofrece crearla con ese nombre.
+5. Si el usuario dice "sí" → Alexa crea la colección y guarda dentro.
+6. Si el usuario dice "no" o da otro nombre → vuelve al paso 3 (loop).
+7. `AMAZON.CancelIntent` / `AMAZON.StopIntent` en cualquier turno → limpia el estado y cierra.
+
+### 14.2 Nuevos endpoints del backend
+
+El backend (`alexa_server.py`) se mantiene **stateless por petición**. El estado conversacional vive íntegramente en los session attributes de la Lambda.
+
+**`GET /collections`** — nuevo. Devuelve todas las colecciones custom del usuario:
+
+```json
+{
+  "collections": [
+    {"id": "01JRMGX1J8M8Y3WEPGK6PZQMAT", "name": "DIETA ANDRES"},
+    ...
+  ]
+}
+```
+
+Reutiliza `_get_cookidoo()` (login cacheado); latencia despreciable a partir del segundo turno (~300 ms). En pruebas devolvió las 10 colecciones de la cuenta.
+
+**`POST /save`** — rediseñado. Antes: `{recipe_id}` → guardaba en `LISTA_ELEGIDA`. Ahora:
+
+```json
+{
+  "recipe_id": "r108828",
+  "collection_name": "dieta andres",
+  "create_if_missing": false
+}
+```
+
+Respuesta si la colección existe:
+
+```json
+{"saved": {"collection_id": "...", "collection_name": "DIETA ANDRES", "recipe_id": "r108828"}, "save_error": null, "available_collections": null}
+```
+
+Respuesta si la colección **no existe** (`create_if_missing=false`):
+
+```json
+{"saved": null, "save_error": "collection_not_found", "available_collections": [{"id": "...", "name": "..."}, ...]}
+```
+
+El campo `available_collections` evita un round-trip extra: la Lambda recibe en el mismo response la lista para leérsela al usuario.
+
+Si `create_if_missing=true` y la colección no existe, el backend llama a `api.add_custom_collection(name)` del SDK (verificado que existe en `cookidoo_api 0.16.0`) y luego añade la receta. Verificado en pruebas: la colección aparece en Cookidoo con el ULID asignado.
+
+### 14.3 Decisión: match normalizado de nombre de colección
+
+El ASR de Alexa devuelve siempre texto en minúsculas, y los nombres de colección en Cookidoo pueden tener mayúsculas (`"DIETA ANDRES"`, `"TEST WEBAPP"`). Comparar literalmente rompería siempre.
+
+Solución: helper `_norm_collection_name(s)` en `alexa_server.py` que aplica `NFKD` + elimina diacríticos + `.lower().strip()`. La búsqueda itera las colecciones comparando `_norm_collection_name(c.name) == _norm_collection_name(collection_name)`. Verificado en prueba: `"dieta andres"` resuelve correctamente a `"DIETA ANDRES"`.
+
+### 14.4 Refactor interno del backend
+
+- **Eliminada** la constante `LISTA_ELEGIDA`. Sustituida por `_LEGACY_LISTA = "DIETA ANDRES"` usada únicamente en el endpoint legacy `/match-and-save-text` (mantenido para retrocompatibilidad durante la transición).
+- **Nueva excepción `CollectionNotFound`**: lleva el nombre propuesto y la lista de colecciones disponibles, para que el endpoint las incluya en el mismo response sin un segundo viaje.
+- **`_add_recipe_to_lista`** renombrada a **`_add_recipe_to_collection`** con firma ampliada:
+  ```python
+  async def _add_recipe_to_collection(recipe_id, collection_name, create_if_missing=False)
+  ```
+  El wrapper `_add_recipe_to_lista` llama a la nueva función con `create_if_missing=False` para no romper `/match-and-save-text`.
+- **`SaveRequest`** (modelo Pydantic) ampliado con `collection_name: str` y `create_if_missing: bool = False`.
+
+### 14.5 Flujo multi-turno en la Lambda (`lambda.mjs`)
+
+La Lambda pasó de one-shot a multi-turno usando session attributes del SDK de Alexa (`handlerInput.attributesManager`). El estado entre turnos:
+
+| atributo | cuándo se setea | contenido |
+|---|---|---|
+| `pendingResults` | tras `ConsultarIntent` | `[{recipe_id, name}]` top-5 |
+| `pendingRecipeId` | tras `ElegirRecetaIntent` | ID de la receta elegida |
+| `pendingRecipeName` | tras `ElegirRecetaIntent` | nombre para confirmar por voz |
+| `awaitingCollection` | tras `ElegirRecetaIntent` | `true` mientras espera nombre de colección |
+| `pendingCollectionName` | tras colección no encontrada | nombre propuesto, por si el usuario confirma creación |
+| `awaitingCreateConfirm` | tras colección no encontrada | `true` mientras espera `AMAZON.YesIntent`/`NoIntent` |
+
+Handlers nuevos añadidos en `lambda.mjs`:
+
+- **`ConsultarIntentHandler`** — modificado. Antes: leía top-3 y cerraba sesión. Ahora: pide `limit: 5`, guarda en `pendingResults`, lee cada receta con su ordinal ("La primera, X. La segunda, Y…") y deja la sesión abierta con `.reprompt(...)`.
+- **`ElegirRecetaIntentHandler`** — nuevo. Slot `numero` tipo `AMAZON.NUMBER`. Solo actúa si hay `pendingResults`. Guarda `pendingRecipeId`/`pendingRecipeName`, marca `awaitingCollection=true`, pregunta colección.
+- **`ElegirColeccionIntentHandler`** — nuevo. Slot `coleccion` tipo `AMAZON.SearchQuery` (mantiene la decisión de §11.2 de no usar slot types custom). Solo actúa si `awaitingCollection`. Llama a `POST /save` con `create_if_missing: false`. Según la respuesta, confirma el guardado o lista las colecciones disponibles y ofrece crear.
+- **`YesIntentHandler`** — nuevo. Solo actúa si `awaitingCreateConfirm`. Llama a `POST /save` con `create_if_missing: true`.
+- **`NoIntentHandler`** — nuevo. Solo actúa si `awaitingCreateConfirm`. Limpia el nombre propuesto y vuelve a pedir colección.
+- **`CancelOrStopIntentHandler`** — nuevo. Cubre `AMAZON.CancelIntent` y `AMAZON.StopIntent`. Limpia todo el estado y cierra sesión.
+
+La función `callBackend` se generalizó para aceptar un `body` arbitrario (antes hardcodeaba `{text, limit: 3}`). El endpoint `ENDPOINT_SAVE` apunta ahora a `/save` (antes a `/match-and-save-text`).
+
+Orden de registro en `addRequestHandlers`: `LaunchRequest → ConsultarIntent → ElegirRecetaIntent → ElegirColeccionIntent → YesIntent → NoIntent → CancelOrStop → Fallback → SessionEnded`. El orden importa: `Yes/No/Cancel` deben declararse antes de `Fallback` para que no los absorba.
+
+### 14.6 Intents que hay que añadir en el modelo Alexa
+
+El modelo JSON de la skill (consola Alexa Developer) debe incluir:
+
+**`ElegirRecetaIntent`** con slot `numero` (`AMAZON.NUMBER`):
+- Samples: `"la {numero}"`, `"la receta {numero}"`, `"quiero la {numero}"`, `"elijo la {numero}"`, `"la número {numero}"`.
+
+**`ElegirColeccionIntent`** con slot `coleccion` (`AMAZON.SearchQuery`):
+- Samples: `"en {coleccion}"`, `"guárdala en {coleccion}"`, `"colección {coleccion}"`, `"en la colección {coleccion}"`, `"en la lista {coleccion}"`.
+
+Built-ins a activar si no estaban: `AMAZON.YesIntent`, `AMAZON.NoIntent`, `AMAZON.CancelIntent`, `AMAZON.StopIntent`.
+
+### 14.7 Verificación de endpoints (2026-05-07)
+
+Pruebas ejecutadas contra el servidor en `localhost:8000` con la BD en Docker (5433):
+
+| Caso | Request | Resultado |
+|---|---|---|
+| Listar colecciones | `GET /collections` | ✅ 10 colecciones devueltas |
+| Guardar con nombre exacto | `POST /save {"collection_name":"DIETA ANDRES"}` | ✅ `saved` relleno |
+| Guardar normalizado | `POST /save {"collection_name":"dieta andres"}` | ✅ resuelve a `DIETA ANDRES` |
+| Colección inexistente | `POST /save {"collection_name":"inventada","create_if_missing":false}` | ✅ `save_error="collection_not_found"` + lista 10 colecciones |
+| Crear y guardar | `POST /save {"collection_name":"coleccion test claude","create_if_missing":true}` | ✅ crea colección (ULID nuevo), guarda receta |
+| Verificar creación | `GET /collections` (tras crear) | ✅ 11 colecciones |
+
+Latencias observadas similares a las de §12.6: `/match-text` ~165 ms, `/save` ~700 ms con login cacheado.
+
+Nota: la colección `"coleccion test claude"` creada durante las pruebas debe borrarse manualmente desde la web de Cookidoo (no se expone `remove_custom_collection` en el servidor).
+
+### 14.8 Archivos tocados
+
+- `alexa_server.py` — eliminada `LISTA_ELEGIDA`; añadidos `_norm_collection_name`, `CollectionNotFound`, `_add_recipe_to_collection`; ampliado `SaveRequest`; reescrito `POST /save`; nuevo `GET /collections`; docstring de cabecera actualizado.
+- `lambda.mjs` — `callBackend` generalizado; `ConsultarIntentHandler` modificado; añadidos `ElegirRecetaIntentHandler`, `ElegirColeccionIntentHandler`, `YesIntentHandler`, `NoIntentHandler`, `CancelOrStopIntentHandler`; `ENDPOINT_SAVE` apunta a `/save`.
+- Modelo Alexa (consola Developer, fuera de este repo): pendiente añadir `ElegirRecetaIntent`, `ElegirColeccionIntent` y activar built-ins `Yes/No/Cancel/Stop`.
+
+---
+
 ## Apéndice A — Referencias técnicas descubiertas
 
 **Endpoint público de búsqueda Cookidoo**:

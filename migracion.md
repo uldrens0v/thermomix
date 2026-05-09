@@ -1,9 +1,19 @@
 # Plan de migración a AWS
 
 **Autor**: Andrés Carrero Fraile
-**Fecha**: 2026-04-25
+**Fecha**: 2026-04-25 — actualizado 2026-05-08
 
 Este documento describe cómo pasar el proyecto del estado actual (BD en Docker local, FastAPI en uvicorn, túnel ngrok) a una arquitectura totalmente en AWS, apta para producción y para entregar como parte del TFG.
+
+---
+
+## 0. Decisiones fijas para esta migración (leer primero)
+
+- **Sin NAT Gateway**: se opta por RDS con `Publicly accessible = Yes` + Security Group restrictivo. Ahorra ~32 €/mes. Válido para TFG; documentar como decisión deliberada en la memoria.
+- **Sin ECS Fargate**: el backend va como Lambda + Mangum. Cold start asumible (~800 ms).
+- **`ingest.py` se lanza manualmente desde el PC**: sin NAT, la Lambda de ingesta no puede salir a internet para llamar a Cookidoo. EventBridge queda para una segunda fase si se añade NAT.
+- **Secretos en SSM Parameter Store**: gratis. No Secrets Manager.
+- **Coste estimado total**: ~15 €/mes (solo RDS t4g.micro).
 
 ---
 
@@ -95,28 +105,33 @@ Lo que **se mantiene igual**: código de `match_engine.py`, `normalize.py`, `ale
 
 El servidor actual (`alexa_server.py`) es FastAPI + uvicorn. Dos caminos razonables para AWS:
 
-#### Opción A — Lambda + Mangum (recomendada)
+#### Opción A — Lambda + Mangum (la elegida)
 
 [Mangum](https://mangum.io) envuelve una ASGI app (FastAPI) para que corra como handler Lambda. La Lambda se pone detrás de API Gateway y el resto del código no cambia.
 
+Ya añadido a `alexa_server.py` (al final del archivo):
+
 ```python
-# alexa_server.py (mismas rutas /match, /match-text, /health)
 from mangum import Mangum
-
-app = FastAPI(lifespan=lifespan)
-# ... rutas ...
-
-handler = Mangum(app)   # <- nuevo entry point para Lambda
+handler = Mangum(app)   # entry point para Lambda
 ```
 
+Y en `requirements.txt`: `mangum==0.19.0`.
+
+En AWS la Lambda debe tener:
+- **Handler**: `alexa_server.handler`
+- **Runtime**: Python 3.12 (Lambda no tiene Python 3.14; el código es compatible)
+- **Timeout**: 30 segundos (el login de Cookidoo puede tardar ~1.5 s + la query)
+- **Memoria**: 256 MB
+- **Variables de entorno**: `DATABASE_URL`, `COOKIDOO_EMAIL`, `COOKIDOO_PASSWORD` (leerlas de SSM en el arranque o ponerlas directamente como env vars de la Lambda para el TFG)
+
 Ventajas:
-- Mismo código que el local — `uvicorn alexa_server:app` sigue funcionando en desarrollo, `Mangum(app)` es el punto de entrada en AWS.
+- Mismo código que el local — `uvicorn alexa_server:app` sigue funcionando en desarrollo.
 - Pago por invocación (hasta 1 M req/mes gratis).
 - Cold start ~800 ms la primera vez, ~50 ms templados.
 
 Desventajas:
-- El `lifespan` de FastAPI corre en cada cold start → se reabre conexión a RDS y se recarga el catálogo de lemmas. No es drama pero hay que ser conscientes. Alternativa: mover la carga a un **container image Lambda** con `SnapStart` (Python todavía no soporta SnapStart, solo Java — no aplica).
-- Lambda sin VPC no puede acceder a RDS (RDS vive en VPC). Opciones: (a) Lambda en la misma VPC + RDS Proxy, (b) RDS público solo durante pruebas.
+- El `lifespan` de FastAPI corre en cada cold start → se reabre conexión a RDS y se recarga el catálogo de lemmas (~2238 lemmas, rápido). Las invocaciones calientes reutilizan `_conn_holder` — sin problema.
 
 **Recomendación práctica**: Lambda en VPC con **RDS Proxy** delante. RDS Proxy pooling abre y cierra conexiones Postgres de forma eficiente, lo cual es crítico para Lambda (cold starts con connection storms).
 
@@ -128,24 +143,35 @@ Solo tiene sentido si en el futuro el backend mantiene estado en memoria que tar
 
 ### 2.3 Lambda de la skill (Node.js)
 
-Apenas cambia. Hoy apunta a `https://underdone-snide-onstage.ngrok-free.dev/match-text`. Tras la migración:
+Apenas cambia. Hoy apunta a las URLs de ngrok. Tras la migración, cambiar las tres constantes en `lambda.mjs` (o `index.mjs` en AWS):
 
 ```js
-const ENDPOINT_API = 'https://<api-id>.execute-api.eu-west-1.amazonaws.com/prod/match-text';
+const BASE_URL           = 'https://<api-id>.execute-api.eu-west-1.amazonaws.com/prod';
+const ENDPOINT_MATCH     = `${BASE_URL}/match-text`;
+const ENDPOINT_SAVE      = `${BASE_URL}/save`;
+const ENDPOINT_COLLECTIONS = `${BASE_URL}/collections`;
 ```
 
-o con **dominio personalizado** (`api.thermomix-tfg.dev`) si se configura Route 53 + ACM.
+Con dominio personalizado (Route 53 + ACM) sería `https://api.thermomix-tfg.dev` en vez del ID de API Gateway.
 
-Se puede quitar la cabecera `ngrok-skip-browser-warning` — es específica de ngrok.
+También eliminar la cabecera `ngrok-skip-browser-warning` del `callBackend` y `callBackendGet` — es específica de ngrok y no hace falta en API Gateway.
 
-### 2.4 Ingesta — Lambda programada
+### 2.4 Ingesta — manual desde el PC (sin NAT)
 
-El `ingest.py` actual es un script one-shot. Para que corra cada 24 h:
+Sin NAT Gateway, `ingest.py` no puede correr como Lambda (no tiene salida a internet para llamar a Cookidoo). Se lanza manualmente desde el PC igual que ahora, pero apuntando a RDS en vez de Docker local:
 
-1. Empaquetarlo como Lambda con imagen de contenedor (ZIP excede el límite si depende de `aiohttp`, `psycopg`, `cookidoo-api`).
-2. **EventBridge Scheduler** con cron `cron(0 4 * * ? *)` → invoca la Lambda todos los días a las 04:00 UTC.
-3. Timeout de la Lambda a 15 min (límite máx). Una corrida completa de 300 recetas tarda ~3 min.
-4. Para descubrimiento **incremental**, añadir filtro por `publishedAt` del endpoint público: solo descargar IDs publicados en las últimas 48 h (margen de un día por si la ingesta anterior falló).
+```bash
+# Cambiar DATABASE_URL en .env al endpoint de RDS:
+DATABASE_URL=postgresql://thermomix:<pass>@<rds-endpoint>:5432/thermomix
+
+# Lanzar como siempre
+ingest_nocturno.bat 500 --skip-existing
+```
+
+Cuando se quiera automatizar (fase futura con NAT):
+1. Empaquetar como Lambda con imagen de contenedor (ZIP excede el límite con `aiohttp`+`psycopg`+`cookidoo-api`).
+2. **EventBridge Scheduler** `cron(0 4 * * ? *)` → 04:00 UTC cada día.
+3. Timeout 15 min (límite máx). Una corrida de 300 recetas tarda ~3 min.
 
 ### 2.5 Red y seguridad
 
@@ -187,35 +213,130 @@ DATABASE_URL = ssm.get_parameter(Name="/thermomix/DATABASE_URL",
 
 ---
 
-## 3. Orden sugerido de ejecución
+## 3. Pasos exactos para la migración (sin NAT)
 
-Iterativo, cada paso deja una versión funcional:
+Cada paso deja una versión funcional. Verificar antes de pasar al siguiente.
 
-1. **Crear RDS, migrar schema + datos** (con la BD accesible desde tu IP). Probar con el `alexa_server.py` local apuntando a RDS en vez de Docker → cambiar `DATABASE_URL` y ya.
-2. **Desplegar el backend como Lambda + API Gateway** (Mangum), pero todavía con RDS público y sin VPC. Probar contra el endpoint API Gateway desde tu máquina.
-3. **Actualizar el `ENDPOINT_API` de la Lambda de la skill** al endpoint API Gateway. Probar desde el simulador Alexa.
-4. **Meter la Lambda backend en VPC**, crear el NAT Gateway, cerrar RDS a acceso público. Primera vez que el tráfico es 100% privado.
-5. **Mover secretos a SSM/Secrets Manager**. Quitar variables de entorno en Lambda.
-6. **Convertir `ingest.py` a Lambda programada con EventBridge**. A partir de aquí la BD se auto-actualiza.
-7. **(Opcional) RDS Proxy delante de RDS** para mitigar connection storms en cold starts masivos.
-8. **(Opcional) Dominio propio** con Route 53 + ACM para que el endpoint sea `api.thermomix-tfg.dev`.
+### Paso 1 — Cuenta AWS y RDS
+
+1. Crear cuenta AWS personal en `aws.amazon.com` (tarjeta para verificar, no cobra nada).
+2. Consola AWS → RDS → **Create database**:
+   - Engine: PostgreSQL 17
+   - Template: Free tier
+   - Instance: `db.t4g.micro`
+   - DB name: `thermomix`, User: `thermomix`, Password: la que quieras
+   - **Publicly accessible: Yes**
+   - Storage: 20 GB gp3
+   - Región: `eu-west-1` (Irlanda)
+3. En el Security Group de RDS, añadir regla inbound: `PostgreSQL (5432)` desde `0.0.0.0/0` (temporal para migración; después restringir a las IPs de Lambda de eu-west-1).
+4. Habilitar extensión:
+   ```sql
+   -- conectar al RDS con psql o DBeaver
+   CREATE EXTENSION IF NOT EXISTS pg_trgm;
+   ```
+5. Aplicar el schema:
+   ```bash
+   psql "postgresql://thermomix:<pass>@<rds-endpoint>:5432/thermomix" -f schema.sql
+   psql ... -f migrate_001.sql
+   psql ... -f edges_seed.sql
+   ```
+6. Migrar datos del Docker local:
+   ```bash
+   pg_dump -h 127.0.0.1 -p 5433 -U thermomix -Fc thermomix > thermomix.dump
+   pg_restore -h <rds-endpoint> -U thermomix -d thermomix thermomix.dump
+   ```
+7. Verificar: `SELECT COUNT(*) FROM recipes;` debe devolver 5219.
+
+### Paso 2 — Probar el backend local contra RDS
+
+Cambiar en `.env`:
+```
+DATABASE_URL=postgresql://thermomix:<pass>@<rds-endpoint>:5432/thermomix
+```
+Arrancar `python alexa_server.py` — si conecta y carga los 2238 lemmas, RDS está bien.
+
+### Paso 3 — Empaquetar el backend para Lambda
+
+```bash
+# Instalar dependencias en una carpeta
+pip install -r requirements.txt -t package/
+
+# Copiar el código fuente
+cp alexa_server.py match_engine.py normalize.py package/
+
+# Crear el ZIP
+cd package && zip -r ../backend.zip . && cd ..
+```
+
+### Paso 4 — Crear la Lambda backend
+
+1. Consola AWS → Lambda → **Create function**
+   - Nombre: `thermomix-backend`
+   - Runtime: **Python 3.12**
+   - Región: `eu-west-1`
+2. Subir `backend.zip` (Upload from → .zip file).
+3. Handler: `alexa_server.handler`
+4. Configuration → General:
+   - Timeout: **30 segundos**
+   - Memory: **256 MB**
+5. Configuration → Environment variables — añadir:
+   - `DATABASE_URL` = `postgresql://thermomix:<pass>@<rds-endpoint>:5432/thermomix`
+   - `COOKIDOO_EMAIL` = tu email de Cookidoo
+   - `COOKIDOO_PASSWORD` = tu password de Cookidoo
+6. **Deploy** (si no lo ha hecho automáticamente al subir el ZIP).
+
+### Paso 5 — Crear API Gateway
+
+1. Consola AWS → API Gateway → **Create API** → HTTP API
+2. Add integration → Lambda → seleccionar `thermomix-backend`
+3. Route: `ANY /{proxy+}` → `thermomix-backend` (captura todas las rutas)
+4. Stage: `prod` (auto-deploy: Yes)
+5. Copiar la URL del endpoint: `https://<api-id>.execute-api.eu-west-1.amazonaws.com/prod`
+6. Probar desde PowerShell:
+   ```powershell
+   Invoke-RestMethod https://<api-id>.execute-api.eu-west-1.amazonaws.com/prod/health
+   Invoke-RestMethod https://<api-id>.execute-api.eu-west-1.amazonaws.com/prod/collections
+   ```
+
+### Paso 6 — Actualizar la Lambda de Alexa (Node.js)
+
+En la Lambda de la skill (`index.mjs`), cambiar las tres constantes:
+```js
+const BASE_URL           = 'https://<api-id>.execute-api.eu-west-1.amazonaws.com/prod';
+const ENDPOINT_MATCH     = `${BASE_URL}/match-text`;
+const ENDPOINT_SAVE      = `${BASE_URL}/save`;
+const ENDPOINT_COLLECTIONS = `${BASE_URL}/collections`;
+```
+Y eliminar el header `ngrok-skip-browser-warning` del `callBackend` y `callBackendGet`.
+**Deploy**.
+
+### Paso 7 — Verificar end-to-end desde Alexa
+
+Simulador Alexa Developer Console → Test:
+- "tengo pollo y arroz" → lista 5 recetas
+- "la segunda" → pregunta colección
+- "en dieta andres" → confirma guardado
+
+Si funciona: **ngrok y Docker ya no son necesarios para el flujo de Alexa**.
 
 ---
 
 ## 4. Coste estimado mensual
 
-| Componente           | Coste aprox. |
-|---------------------|--------------|
-| RDS `t4g.micro` SA  | 13 €         |
-| Lambda backend      | 0 € (free tier) |
-| Lambda ingesta      | 0 € (1/día)  |
-| API Gateway HTTP    | 0 € (<1M req/mes) |
-| NAT Gateway         | 32 €         |
-| Secrets Manager (3) | 1.20 €       |
-| CloudWatch Logs     | <1 €         |
-| **Total**           | **~47 €/mes** |
+Arquitectura adoptada (sin NAT):
 
-El **NAT Gateway domina**. Para TFG, alternativa: dejar las Lambdas fuera de VPC y RDS con `Publicly accessible = Yes` + Security Group restrictivo por IP de las ranges Lambda de `eu-west-1` (documentado por AWS). Es menos elegante pero reduce el coste a ~15 €/mes.
+| Componente | Coste aprox. |
+|---|---|
+| RDS `db.t4g.micro` (Single-AZ) | 13 €/mes (gratis primeros 12 meses con cuenta nueva) |
+| Lambda backend | 0 € (free tier permanente) |
+| API Gateway HTTP | 0 € (<1M req/mes, free tier permanente) |
+| CloudWatch Logs | <1 € |
+| **Total** | **~14 €/mes** (0 € durante el primer año) |
+
+Elementos descartados y por qué:
+- **NAT Gateway** (32 €/mes) → no necesario porque RDS es público y `ingest.py` corre desde el PC.
+- **Secrets Manager** (1.20 €/mes) → sustituido por variables de entorno directas en la Lambda para el TFG.
+- **RDS Proxy** (15 €/mes) → no necesario con el volumen de uso del TFG.
 
 ---
 

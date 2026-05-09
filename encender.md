@@ -109,12 +109,15 @@ Debe responder `{"ok":true}` igual que el paso 2 pero atravesando ngrok.
 La Lambda **no se "enciende"** —siempre está lista para invocarse cuando Alexa la llama—. Lo que sí hay que comprobar es:
 
 1. Acceder a la consola AWS → región **eu-west-1** (Irlanda) → Lambda → tu función (la que está enlazada a la skill).
-2. En la pestaña **Code**, abrir `index.mjs` y comprobar que las constantes `ENDPOINT_MATCH` y `ENDPOINT_SAVE` apuntan al subdominio ngrok actual:
+2. En la pestaña **Code**, abrir `index.mjs` y comprobar que las constantes apuntan al subdominio ngrok actual:
 
    ```js
-   const ENDPOINT_MATCH = 'https://underdone-snide-onstage.ngrok-free.dev/match-text';
-   const ENDPOINT_SAVE  = 'https://underdone-snide-onstage.ngrok-free.dev/match-and-save-text';
+   const ENDPOINT_MATCH       = 'https://underdone-snide-onstage.ngrok-free.dev/match-text';
+   const ENDPOINT_SAVE        = 'https://underdone-snide-onstage.ngrok-free.dev/save';
+   const ENDPOINT_COLLECTIONS = 'https://underdone-snide-onstage.ngrok-free.dev/collections';
    ```
+
+   > `ENDPOINT_SAVE` apunta ahora a `/save` (no a `/match-and-save-text` como antes del refactor de §14).
 
 3. Si has cambiado algo del código, **Deploy** (botón naranja arriba a la derecha). Sin Deploy los cambios no entran en vigor.
 4. Comprobar que el **Runtime** sigue siendo `Node.js 20.x` o superior (`fetch` global solo existe desde Node 18).
@@ -146,23 +149,42 @@ Invoke-RestMethod -Uri https://underdone-snide-onstage.ngrok-free.dev/match-text
 
 Debes ver `query.matched` con los lemmas y `results` con recetas.
 
-### 6.2 Prueba del endpoint de guardado
+### 6.2 Prueba de los nuevos endpoints
+
+Listar colecciones:
 
 ```powershell
-Invoke-RestMethod -Uri https://underdone-snide-onstage.ngrok-free.dev/match-and-save-text `
-    -Method Post -ContentType 'application/json' `
-    -Body '{"text":"tengo pollo y arroz","limit":3}' | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Uri https://underdone-snide-onstage.ngrok-free.dev/collections | ConvertTo-Json -Depth 3
 ```
 
-Debes ver además del `query`/`results` un campo `saved` con `recipe_id`, `recipe_name`, `collection_name="DIETA ANDRES"` y `collection_id`. La receta aparecerá en `cookidoo.es` dentro de la lista DIETA ANDRES.
+Guardar una receta en una colección existente:
 
-### 6.3 Prueba por voz desde el simulador
+```powershell
+Invoke-RestMethod -Uri https://underdone-snide-onstage.ngrok-free.dev/save `
+    -Method Post -ContentType 'application/json' `
+    -Body '{"recipe_id":"r108828","collection_name":"dieta andres","create_if_missing":false}' | ConvertTo-Json -Depth 3
+```
 
-En la pestaña **Test** del Developer Console:
+Debes ver `saved.collection_name = "DIETA ANDRES"` (la normalización sin tildes/mayúsculas funciona).
 
-- *"abre mi thermomix"* → bienvenida.
-- *"tengo pollo y arroz"* → lectura de recetas (no guarda).
-- *"guarda una receta con pollo y arroz"* → confirmación de guardado por voz + receta visible en Cookidoo.
+### 6.3 Prueba por voz desde el simulador — flujo multi-turno
+
+En la pestaña **Test** del Developer Console (toggle en **Development**):
+
+**Flujo feliz (colección existente):**
+1. *"abre mi thermomix"* → bienvenida.
+2. *"tengo pollo y arroz"* → Alexa lee hasta 5 recetas con ordinal ("La primera…").
+3. *"la segunda"* → Alexa confirma la receta y pregunta en qué colección guardarla.
+4. *"en dieta andres"* → Alexa confirma guardado. La receta aparece en Cookidoo.
+
+**Flujo con colección incorrecta:**
+1–3. Igual que arriba.
+4. *"en colección inventada"* → Alexa lista todas tus colecciones y pregunta si quieres crear esa nueva.
+5. *"sí"* → Alexa crea la colección y guarda la receta dentro.
+   (O *"no"* → Alexa vuelve a pedir colección.)
+
+**Cancelar en cualquier momento:**
+- *"cancela"* o *"para"* → Alexa limpia el estado y se despide.
 
 ### 6.4 Prueba en un Echo real
 
@@ -194,7 +216,10 @@ La Lambda y la skill en AWS no requieren "apagado": siguen ahí pero no consumen
 | Alexa dice `"Error: TypeError. fetch is not defined"` | Runtime Lambda < Node 18 | Cambiar Runtime a Node 20.x en la consola Lambda |
 | `cookidoo` falla con `CookidooAuthException` | Token caducado y/o credenciales malas | Las credenciales viven en `.env`; el backend reintenta una vez automáticamente |
 | El primer guardado tarda ~2 s | Login Cookidoo perezoso, primera vez | Normal; siguientes peticiones reutilizan la sesión y bajan a ~250 ms |
-| La receta no aparece en DIETA ANDRES | La colección fue renombrada/borrada en Cookidoo | El backend devuelve `save_error: "Colección 'DIETA ANDRES' no encontrada"` |
+| Alexa no reconoce "la segunda" | `ElegirRecetaIntent` no está en el modelo o el modelo no se recompilado | Añadir el intent en la consola y pulsar **Build Model** |
+| Alexa no reconoce "en dieta andres" | `ElegirColeccionIntent` no está en el modelo | Igual que arriba |
+| `/save` devuelve `collection_not_found` con colección que existe | Diferencia de mayúsculas/tildes → el backend normaliza, pero comprobar que `_norm_collection_name` está desplegado | Reiniciar el servidor FastAPI |
+| La receta no aparece en la colección esperada | La colección fue renombrada en Cookidoo | `GET /collections` para ver los nombres actuales |
 
 ---
 

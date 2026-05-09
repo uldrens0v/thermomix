@@ -4,6 +4,7 @@ psycopg[binary]==3.3.3
 anyio==4.12.1
 cookidoo-api==0.16.0
 fastapi==0.135.1
+mangum==0.19.0
 h11==0.16.0
 httptools==0.7.1
 isodate==0.7.2

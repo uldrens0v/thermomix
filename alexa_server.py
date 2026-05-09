@@ -7,13 +7,19 @@ Endpoints:
   POST /match-text         {"text": "...", "limit": N}
                            Frase libre (AMAZON.SearchQuery). Tokenización greedy.
 
-  POST /match-and-save-text {"text": "...", "limit": N}
-                           Como /match-text + añade la mejor receta a la colección
-                           Cookidoo configurada en LISTA_ELEGIDA.
+  GET  /collections        Devuelve todas las colecciones custom del usuario Cookidoo.
 
-  POST /save               {"recipe_id": "r923814"}
-                           Guarda una receta concreta (por ID) en LISTA_ELEGIDA.
-                           Usado por el flujo de diálogo multi-turno de Alexa.
+  POST /save               {"recipe_id": "r923814", "collection_name": "DIETA ANDRES",
+                            "create_if_missing": false}
+                           Guarda receta en la colección indicada. Si no existe y
+                           create_if_missing=true, la crea. Si no existe y
+                           create_if_missing=false, devuelve save_error="collection_not_found"
+                           y la lista de colecciones disponibles en available_collections.
+                           Usado por el flujo multi-turno de Alexa (session attributes).
+
+  POST /match-and-save-text {"text": "...", "limit": N}  [LEGACY]
+                           Como /match-text + añade results[0] a DIETA ANDRES hardcoded.
+                           Usar /match-text + /save en flujos nuevos.
 
 Arrancar:
     python alexa_server.py
@@ -50,9 +56,8 @@ SPAIN_LOCALE = CookidooLocalizationConfig(
     url="https://cookidoo.es/foundation/es-ES",
 )
 
-# Colección de Cookidoo donde se guardan las recetas elegidas. Hardcoded por
-# ahora; en una versión multi-usuario sería un atributo del usuario.
-LISTA_ELEGIDA = "DIETA ANDRES"
+# Colección legacy para /match-and-save-text (flujo antiguo one-shot).
+_LEGACY_LISTA = "DIETA ANDRES"
 
 
 class MatchRequest(BaseModel):
@@ -67,6 +72,15 @@ class MatchTextRequest(BaseModel):
 
 class SaveRequest(BaseModel):
     recipe_id: str
+    collection_name: str
+    create_if_missing: bool = False
+
+
+class CollectionNotFound(Exception):
+    def __init__(self, name: str, available: list[dict[str, str]]) -> None:
+        super().__init__(name)
+        self.name = name
+        self.available = available
 
 
 # Palabras de relleno que nunca pueden ser un ingrediente. Se descartan solo
@@ -112,16 +126,38 @@ async def _drop_cookidoo() -> None:
             await http.close()
 
 
-async def _add_recipe_to_lista(recipe_id: str, lista: str) -> dict[str, str]:
-    """Añade `recipe_id` a la colección `lista`. Reintenta una vez tras AuthException."""
+def _norm_collection_name(s: str) -> str:
+    """Normaliza nombre de colección para comparación: minúsculas y sin tildes."""
+    nfkd = unicodedata.normalize("NFKD", s)
+    ascii_s = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return ascii_s.lower().strip()
+
+
+async def _add_recipe_to_collection(
+    recipe_id: str,
+    collection_name: str,
+    create_if_missing: bool = False,
+) -> dict[str, str]:
+    """Añade `recipe_id` a `collection_name`. Reintenta una vez tras AuthException.
+
+    Lanza CollectionNotFound (con la lista de colecciones disponibles) si el nombre
+    no coincide con ninguna colección y create_if_missing es False.
+    Si create_if_missing es True crea la colección antes de añadir.
+    """
     rid = recipe_id if recipe_id.startswith("r") else f"r{recipe_id}"
+    norm_name = _norm_collection_name(collection_name)
 
     async def _do():
         api = await _get_cookidoo()
         collections = await api.get_custom_collections()
-        target = next((c for c in collections if c.name == lista), None)
+        target = next((c for c in collections if _norm_collection_name(c.name) == norm_name), None)
         if target is None:
-            raise RuntimeError(f"Colección '{lista}' no encontrada en la cuenta")
+            if create_if_missing:
+                print(f"[cookidoo] creando coleccion '{collection_name}'...")
+                target = await api.add_custom_collection(collection_name)
+            else:
+                available = [{"id": c.id, "name": c.name} for c in collections]
+                raise CollectionNotFound(collection_name, available)
         await api.add_recipes_to_custom_collection(target.id, [rid])
         return {"collection_id": target.id, "collection_name": target.name, "recipe_id": rid}
 
@@ -131,6 +167,11 @@ async def _add_recipe_to_lista(recipe_id: str, lista: str) -> dict[str, str]:
         print("[cookidoo] token caducado, re-login")
         await _drop_cookidoo()
         return await _do()
+
+
+async def _add_recipe_to_lista(recipe_id: str, lista: str) -> dict[str, str]:
+    """Wrapper legacy usado por /match-and-save-text. Usar _add_recipe_to_collection en código nuevo."""
+    return await _add_recipe_to_collection(recipe_id, lista, create_if_missing=False)
 
 
 def _strip_accents(s: str) -> str:
@@ -408,9 +449,9 @@ async def match_and_save_text_endpoint(request: Request):
         return response
 
     best = results[0]
-    print(f"[cookidoo] añadiendo mejor receta {best.recipe_id} ({best.name!r}) a {LISTA_ELEGIDA!r}...")
+    print(f"[cookidoo] añadiendo mejor receta {best.recipe_id} ({best.name!r}) a {_LEGACY_LISTA!r}...")
     try:
-        info_save = await _add_recipe_to_lista(best.recipe_id, LISTA_ELEGIDA)
+        info_save = await _add_recipe_to_lista(best.recipe_id, _LEGACY_LISTA)
         print(f"[cookidoo] OK -> {info_save}")
         response["saved"] = {
             "recipe_id": best.recipe_id,
@@ -431,23 +472,52 @@ async def match_and_save_text_endpoint(request: Request):
 async def save_endpoint(req: SaveRequest):
     print()
     print("=" * 72)
-    print(f"POST /save  recipe_id={req.recipe_id!r}")
-    print(f"  -> guardando en '{LISTA_ELEGIDA}'...")
+    print(f"POST /save  recipe_id={req.recipe_id!r}  collection={req.collection_name!r}  create={req.create_if_missing}")
     try:
-        info = await _add_recipe_to_lista(req.recipe_id, LISTA_ELEGIDA)
+        info = await _add_recipe_to_collection(req.recipe_id, req.collection_name, req.create_if_missing)
         print(f"  -> OK: {info}")
         print("=" * 72)
-        return {"saved": info, "save_error": None}
+        return {"saved": info, "save_error": None, "available_collections": None}
+    except CollectionNotFound as e:
+        print(f"  -> coleccion no encontrada: {e.name!r}")
+        print("=" * 72)
+        return {"saved": None, "save_error": "collection_not_found", "available_collections": e.available}
     except (CookidooRequestException, RuntimeError) as e:
         print(f"  -> error: {e}")
         print("=" * 72)
-        return {"saved": None, "save_error": str(e)}
+        return {"saved": None, "save_error": str(e), "available_collections": None}
+
+
+@app.get("/collections")
+async def collections_endpoint():
+    print()
+    print("=" * 72)
+    print("GET /collections")
+    try:
+        api = await _get_cookidoo()
+        cols = await api.get_custom_collections()
+    except CookidooAuthException:
+        await _drop_cookidoo()
+        api = await _get_cookidoo()
+        cols = await api.get_custom_collections()
+    result = [{"id": c.id, "name": c.name} for c in cols]
+    print(f"  -> {len(result)} colecciones")
+    print("=" * 72)
+    return {"collections": result}
 
 
 @app.get("/health")
 async def health():
     return {"ok": True}
 
+
+# Entry point para AWS Lambda (Mangum envuelve la ASGI app).
+# En local se sigue usando uvicorn directamente — esta línea no interfiere.
+try:
+    from mangum import Mangum
+    handler = Mangum(app)
+except ImportError:
+    pass  # mangum no instalado en local sin pip install mangum
 
 if __name__ == "__main__":
     if sys.platform == "win32":
