@@ -1,7 +1,33 @@
+# Secretos
 .env
+
+# Editor / IDE
 .claude/
 .idea/
+.vscode/
+
+# Python
 __pycache__/
 *.pyc
-main.py
+*.pyo
+.venv/
+venv/
+
+# Logs y artefactos locales
+logs/
+*.log
+srv_*.txt
+server_test.log
+
+# Builds y artefactos de documentación
+build/
+diapositivas/
+presentacion/
+docs/entregables/
 *.pdf
+*.docx
+*.pptx
+
+# SO
+.DS_Store
+Thumbs.db

@@ -40,25 +40,6 @@
                     "samples": []
                 },
                 {
-                    "name": "GuardarRecetaIntent",
-                    "slots": [
-                        {
-                            "name": "consulta",
-                            "type": "AMAZON.SearchQuery"
-                        }
-                    ],
-                    "samples": [
-                        "guarda una receta con {consulta}",
-                        "guárdame una receta con {consulta}",
-                        "guarda en mi lista una receta con {consulta}",
-                        "añade a la lista una receta con {consulta}",
-                        "agrega una receta con {consulta}",
-                        "apunta una receta con {consulta}",
-                        "tengo {consulta} guarda una receta",
-                        "con {consulta} guarda una receta"
-                    ]
-                },
-                {
                     "name": "HelloWorldIntent",
                     "slots": [],
                     "samples": [

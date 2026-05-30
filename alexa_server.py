@@ -108,7 +108,10 @@ async def _get_cookidoo() -> Cookidoo:
         password = os.getenv("COOKIDOO_PASSWORD")
         if not email or not password:
             raise RuntimeError("Faltan COOKIDOO_EMAIL/PASSWORD en .env")
-        http = aiohttp.ClientSession()
+        # cookidoo-api >=0.17.1 usa flujo OAuth2 de navegador (Vorwerk deshabilito
+        # el password grant). El nuevo login retiene cookies cross-domain, lo que
+        # exige un CookieJar(unsafe=True); sin el, login() no persiste la sesion.
+        http = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
         api = Cookidoo(http, CookidooConfig(
             email=email, password=password, localization=SPAIN_LOCALE))
         await api.login()
@@ -168,6 +171,14 @@ async def _add_recipe_to_collection(
         print("[cookidoo] token caducado, re-login")
         await _drop_cookidoo()
         return await _do()
+    except (RuntimeError, aiohttp.ClientError) as e:
+        # En Lambda la ClientSession cacheada puede morir entre invocaciones
+        # ("Session is closed", "Connector is closed", etc.). Re-login y reintenta.
+        if "closed" in str(e).lower() or isinstance(e, aiohttp.ClientError):
+            print(f"[cookidoo] sesion HTTP muerta ({e}), re-login")
+            await _drop_cookidoo()
+            return await _do()
+        raise
 
 
 async def _add_recipe_to_lista(recipe_id: str, lista: str) -> dict[str, str]:
@@ -190,6 +201,45 @@ def _load_known_lemmas(conn: psycopg.Connection) -> set[str]:
     with conn.cursor() as cur:
         cur.execute("SELECT lemma_canonical FROM ingredients")
         return {r[0] for r in cur.fetchall()}
+
+
+# SQL de upsert: una fila por token. Reaparecer incrementa el contador y refresca
+# la ultima frase/origen. El indice ix_not_found_hits ordena por frecuencia.
+_NOT_FOUND_UPSERT = """
+    INSERT INTO not_found (token, last_query, source)
+    VALUES (%s, %s, %s)
+    ON CONFLICT (token) DO UPDATE
+    SET hit_count  = not_found.hit_count + 1,
+        last_query = EXCLUDED.last_query,
+        source     = EXCLUDED.source,
+        last_seen  = NOW()
+"""
+
+
+def _log_not_found(
+    conn: psycopg.Connection,
+    tokens: list[str],
+    query_text: str,
+    source: str,
+) -> None:
+    """Registra tokens no reconocidos en la tabla `not_found` (upsert por token).
+
+    Best-effort: cualquier fallo se traga (con rollback) para no romper la
+    respuesta al usuario. La observabilidad nunca debe degradar el servicio.
+    """
+    if not tokens:
+        return
+    try:
+        with conn.cursor() as cur:
+            for tok in tokens:
+                cur.execute(_NOT_FOUND_UPSERT, (tok, query_text, source))
+        conn.commit()
+    except Exception as e:  # noqa: BLE001 - logging best-effort
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[not_found] no se pudo registrar {tokens}: {e}")
 
 
 @asynccontextmanager
@@ -274,6 +324,10 @@ async def match_endpoint(request: Request):
     results, info = await asyncio.to_thread(match_recipes, conn, req.ingredients, req.limit)
 
     _print_results(results, info)
+
+    await asyncio.to_thread(
+        _log_not_found, conn, info.not_found, " ".join(req.ingredients), "/match"
+    )
 
     return {
         "query": {
@@ -365,6 +419,9 @@ async def _run_match_text(req: MatchTextRequest, raw: bytes, client: str, route:
     if not matched:
         print("  Sin lemmas reconocibles → sin búsqueda.")
         print("=" * 72)
+        await asyncio.to_thread(
+            _log_not_found, _conn_holder["conn"], not_found, req.text, route
+        )
         return {
             "query": {
                 "text": req.text,
@@ -389,6 +446,10 @@ async def _run_match_text(req: MatchTextRequest, raw: bytes, client: str, route:
     for nf in info.not_found:
         if nf not in combined_not_found:
             combined_not_found.append(nf)
+
+    await asyncio.to_thread(
+        _log_not_found, conn, combined_not_found, req.text, route
+    )
 
     merged_info = QueryInfo(
         original=[req.text], lemmas=info.lemmas,
@@ -542,10 +603,13 @@ async def collections_endpoint():
     try:
         api = await _get_cookidoo()
         cols = await api.get_custom_collections()
-    except CookidooAuthException:
-        await _drop_cookidoo()
-        api = await _get_cookidoo()
-        cols = await api.get_custom_collections()
+    except (CookidooAuthException, RuntimeError, aiohttp.ClientError) as e:
+        if isinstance(e, CookidooAuthException) or "closed" in str(e).lower() or isinstance(e, aiohttp.ClientError):
+            await _drop_cookidoo()
+            api = await _get_cookidoo()
+            cols = await api.get_custom_collections()
+        else:
+            raise
     result = [{"id": c.id, "name": c.name} for c in cols]
     print(f"  -> {len(result)} colecciones")
     print("=" * 72)

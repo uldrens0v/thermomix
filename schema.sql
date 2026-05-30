@@ -39,7 +39,21 @@ CREATE TABLE IF NOT EXISTS ingredient_edges (
   PRIMARY KEY (child_lemma, parent_lemma, relation)
 );
 
+-- Observabilidad: tokens que el backend no logró resolver (ver migrate_002_not_found.sql).
+-- Una fila por token único, con contador de frecuencia. La BD es la única fuente
+-- de verdad: nada de ingredientes no reconocidos se silencia, todos aterrizan aquí.
+CREATE TABLE IF NOT EXISTS not_found (
+    id          SERIAL PRIMARY KEY,
+    token       TEXT UNIQUE NOT NULL,
+    hit_count   INT NOT NULL DEFAULT 1,
+    last_query  TEXT,
+    source      TEXT,
+    first_seen  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_ri_ingredient        ON recipe_ingredients(ingredient_id);
 CREATE INDEX IF NOT EXISTS idx_ri_recipe            ON recipe_ingredients(recipe_id);
 CREATE INDEX IF NOT EXISTS ix_ingredients_lemma_trgm ON ingredients USING gin (lemma_canonical gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS ix_edges_parent          ON ingredient_edges (parent_lemma);
+CREATE INDEX IF NOT EXISTS ix_not_found_hits        ON not_found (hit_count DESC);

@@ -74,7 +74,7 @@ SELECT
 FROM best b
 JOIN recipes r ON r.id = b.recipe_id
 GROUP BY b.recipe_id, r.name
-ORDER BY score DESC, matched_count DESC
+ORDER BY matched_count DESC, score DESC, b.recipe_id
 LIMIT %s
 """
 

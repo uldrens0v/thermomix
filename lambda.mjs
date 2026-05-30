@@ -1,6 +1,6 @@
 import Alexa from 'ask-sdk-core';
 
-const BASE_URL = 'https://underdone-snide-onstage.ngrok-free.dev';
+const BASE_URL = 'https://nf0onnbi1j.execute-api.us-east-1.amazonaws.com';
 const ENDPOINT_MATCH       = `${BASE_URL}/match-text`;
 const ENDPOINT_SAVE        = `${BASE_URL}/save`;
 const ENDPOINT_COLLECTIONS = `${BASE_URL}/collections`;
@@ -43,8 +43,12 @@ function escapeXml(s) {
         .replace(/>/g, '&gt;');
 }
 
+const SPEECH_RATE = '90%';
 function speakSSML(inner) {
-    return `<speak>${inner}</speak>`;
+    return `<speak><prosody rate="${SPEECH_RATE}">${inner}</prosody></speak>`;
+}
+function say(plain) {
+    return speakSSML(escapeXml(plain));
 }
 
 const PAUSA_CORTA = '<break time="250ms"/>';
@@ -56,10 +60,7 @@ async function callBackend(url, body, timeoutMs = 8000) {
     try {
         const response = await fetch(url, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'ngrok-skip-browser-warning': 'true'
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
             signal: ctrl.signal
         });
@@ -76,7 +77,6 @@ async function callBackendGet(url, timeoutMs = 8000) {
     try {
         const response = await fetch(url, {
             method: 'GET',
-            headers: { 'ngrok-skip-browser-warning': 'true' },
             signal: ctrl.signal
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -111,8 +111,16 @@ function clearState(sa) {
 function buildResultsSSML({ results, matched, notFound, hasMore, offset }) {
     const ing = matched.join(', ');
     const n = results.length;
+    const totalIng = matched.length;
     const introTpl = n === 1 ? pick(FRASES_INTRO_SINGULAR) : pick(FRASES_INTRO_PLURAL);
     const intro = introTpl.replace('{n}', numTxt(n)).replace('{ing}', escapeXml(ing));
+
+    // Indicar cobertura: si todas las recetas cubren los N ingredientes pedidos,
+    // no decimos nada; si no, decimos cuántos cubre la primera (la mejor).
+    const bestMatched = results.length > 0 ? (results[0].matched_count ?? totalIng) : totalIng;
+    const cobertura = (totalIng > 1 && bestMatched < totalIng)
+        ? ` La mejor cubre ${numTxt(bestMatched)} de tus ${numTxt(totalIng)} ingredientes.`
+        : '';
 
     const lista = results.map((r, i) =>
         `La <emphasis level="moderate">${ORDINALES[i]}</emphasis>${PAUSA_CORTA} ${escapeXml(r.name)}.`
@@ -126,7 +134,7 @@ function buildResultsSSML({ results, matched, notFound, hasMore, offset }) {
         : '';
     const peticion = ` ${PAUSA_MEDIA} ${pick(FRASES_PEDIR_NUMERO)}`;
 
-    return speakSSML(`${intro} ${PAUSA_MEDIA} ${lista}${aviso}${continuacion}${peticion}`);
+    return speakSSML(`${intro}${cobertura} ${PAUSA_MEDIA} ${lista}${aviso}${continuacion}${peticion}`);
 }
 
 const LaunchRequestHandler = {
@@ -135,7 +143,7 @@ const LaunchRequestHandler = {
     },
     handle(handlerInput) {
         return handlerInput.responseBuilder
-            .speak(speakSSML(`<emphasis level="moderate">Mi Thermomix</emphasis> a la escucha. ${PAUSA_CORTA} ¿Qué ingredientes tienes?`))
+            .speak(speakSSML(`Bienvenido a <emphasis level="moderate">Termovoz</emphasis>. ${PAUSA_CORTA} ¿Qué ingredientes tienes?`))
             .reprompt('¿Qué ingredientes quieres buscar?')
             .getResponse();
     }
@@ -150,7 +158,7 @@ const ConsultarIntentHandler = {
         const consulta = Alexa.getSlotValue(handlerInput.requestEnvelope, 'consulta');
         if (!consulta || !consulta.trim()) {
             return handlerInput.responseBuilder
-                .speak('No he entendido los ingredientes. ¿Qué ingredientes quieres buscar?')
+                .speak(say('No he entendido los ingredientes. ¿Qué ingredientes quieres buscar?'))
                 .reprompt('¿Qué ingredientes quieres buscar?')
                 .getResponse();
         }
@@ -165,18 +173,18 @@ const ConsultarIntentHandler = {
                 const txt = notFound.length > 0
                     ? `No he reconocido los ingredientes: ${notFound.join(', ')}.`
                     : 'No he reconocido ningún ingrediente.';
-                return handlerInput.responseBuilder.speak(txt).reprompt('Dime otros ingredientes.').getResponse();
+                return handlerInput.responseBuilder.speak(say(txt)).reprompt('Dime otros ingredientes.').getResponse();
             }
             if (results.length === 0) {
                 return handlerInput.responseBuilder
-                    .speak(`He reconocido ${matched.join(', ')}, pero no he encontrado recetas.`)
+                    .speak(say(`He reconocido ${matched.join(', ')}, pero no he encontrado recetas.`))
                     .reprompt('Prueba con otros ingredientes.')
                     .getResponse();
             }
 
             const sa = getSA(handlerInput);
             clearState(sa);
-            sa.pendingResults = results.map(r => ({ recipe_id: r.recipe_id, name: r.name }));
+            sa.pendingResults = results.map(r => ({ recipe_id: r.recipe_id, name: r.name, matched_count: r.matched_count }));
             sa.pendingMatched = matched;
             sa.pendingNotFound = notFound;
             sa.pendingQuery = consulta;
@@ -192,7 +200,7 @@ const ConsultarIntentHandler = {
         } catch (error) {
             console.error('Error:', error);
             return handlerInput.responseBuilder
-                .speak(`Error: ${error.name}. ${error.message}`)
+                .speak(say(`Error: ${error.name}. ${error.message}`))
                 .getResponse();
         }
     }
@@ -234,7 +242,7 @@ const SiguienteIntentHandler = {
         const sa = getSA(handlerInput);
         if (!sa.pendingHasMore) {
             return handlerInput.responseBuilder
-                .speak(`${pick(FRASES_NO_MAS)} ¿Quieres elegir alguna de las anteriores o probar con otros ingredientes?`)
+                .speak(say(`${pick(FRASES_NO_MAS)} ¿Quieres elegir alguna de las anteriores o probar con otros ingredientes?`))
                 .reprompt('Di el número de una receta o dime nuevos ingredientes.')
                 .getResponse();
         }
@@ -253,12 +261,12 @@ const SiguienteIntentHandler = {
                 sa.pendingHasMore = false;
                 setSA(handlerInput, sa);
                 return handlerInput.responseBuilder
-                    .speak(`${pick(FRASES_NO_MAS)} ¿Quieres elegir alguna de las anteriores?`)
+                    .speak(say(`${pick(FRASES_NO_MAS)} ¿Quieres elegir alguna de las anteriores?`))
                     .reprompt('Di el número de una receta.')
                     .getResponse();
             }
 
-            sa.pendingResults = results.map(r => ({ recipe_id: r.recipe_id, name: r.name }));
+            sa.pendingResults = results.map(r => ({ recipe_id: r.recipe_id, name: r.name, matched_count: r.matched_count }));
             sa.pendingMatched = matched;
             sa.pendingOffset = newOffset;
             sa.pendingHasMore = hasMore;
@@ -272,7 +280,7 @@ const SiguienteIntentHandler = {
         } catch (error) {
             console.error('Error:', error);
             return handlerInput.responseBuilder
-                .speak(`Error al pedir más recetas: ${error.name}. ${error.message}`)
+                .speak(say(`Error al pedir más recetas: ${error.name}. ${error.message}`))
                 .getResponse();
         }
     }
@@ -303,7 +311,7 @@ const ElegirRecetaIntentHandler = {
         if (isNaN(numero) || numero < 1 || numero > results.length) {
             const max = results.length;
             return handlerInput.responseBuilder
-                .speak(`Por favor, di un número entre uno y ${numTxt(max)}, o di "la primera", "la segunda", etcétera.`)
+                .speak(say(`Por favor, di un número entre uno y ${numTxt(max)}, o di "la primera", "la segunda", etcétera.`))
                 .reprompt(`Di un número entre uno y ${numTxt(max)}.`)
                 .getResponse();
         }
@@ -352,7 +360,7 @@ const ElegirColeccionIntentHandler = {
 
         if (!coleccion || !coleccion.trim()) {
             return handlerInput.responseBuilder
-                .speak('No he entendido el nombre de la colección. ¿En qué colección quieres guardarla?')
+                .speak(say('No he entendido el nombre de la colección. ¿En qué colección quieres guardarla?'))
                 .reprompt('Di el nombre de la colección.')
                 .getResponse();
         }
@@ -379,19 +387,19 @@ const ElegirColeccionIntentHandler = {
                 sa.awaitingCreateConfirm = true;
                 setSA(handlerInput, sa);
                 return handlerInput.responseBuilder
-                    .speak(`No tienes ninguna colección llamada ${coleccion}. Tus colecciones son: ${nombres}. ¿Quieres que cree una nueva colección llamada ${coleccion}?`)
+                    .speak(say(`No tienes ninguna colección llamada ${coleccion}. Tus colecciones son: ${nombres}. ¿Quieres que cree una nueva colección llamada ${coleccion}?`))
                     .reprompt(`¿Creo la colección ${coleccion}? Di sí o no, o di el nombre de otra colección.`)
                     .getResponse();
             }
 
             return handlerInput.responseBuilder
-                .speak(`No he podido guardar la receta. ${r.save_error ?? ''}`)
+                .speak(say(`No he podido guardar la receta. ${r.save_error ?? ''}`))
                 .reprompt('¿En qué colección quieres guardarla?')
                 .getResponse();
         } catch (error) {
             console.error('Error:', error);
             return handlerInput.responseBuilder
-                .speak(`Error al guardar: ${error.name}. ${error.message}`)
+                .speak(say(`Error al guardar: ${error.name}. ${error.message}`))
                 .getResponse();
         }
     }
@@ -423,13 +431,13 @@ const YesIntentHandler = {
             }
 
             return handlerInput.responseBuilder
-                .speak(`No he podido crear la colección. ${r.save_error ?? ''}`)
+                .speak(say(`No he podido crear la colección. ${r.save_error ?? ''}`))
                 .reprompt('¿En qué colección quieres guardarla?')
                 .getResponse();
         } catch (error) {
             console.error('Error:', error);
             return handlerInput.responseBuilder
-                .speak(`Error al crear la colección: ${error.name}. ${error.message}`)
+                .speak(say(`Error al crear la colección: ${error.name}. ${error.message}`))
                 .getResponse();
         }
     }
@@ -440,16 +448,40 @@ const NoIntentHandler = {
         if (Alexa.getRequestType(handlerInput.requestEnvelope) !== 'IntentRequest') return false;
         if (Alexa.getIntentName(handlerInput.requestEnvelope) !== 'AMAZON.NoIntent') return false;
         const sa = getSA(handlerInput);
-        return !!sa.awaitingCreateConfirm;
+        return !!sa.awaitingCreateConfirm
+            || !!sa.awaitingCollection
+            || (Array.isArray(sa.pendingResults) && sa.pendingResults.length > 0);
     },
     handle(handlerInput) {
         const sa = getSA(handlerInput);
-        delete sa.pendingCollectionName;
-        delete sa.awaitingCreateConfirm;
+
+        // Caso 1: estabamos confirmando crear una coleccion nueva -> no crear, volver a pedir coleccion.
+        if (sa.awaitingCreateConfirm) {
+            delete sa.pendingCollectionName;
+            delete sa.awaitingCreateConfirm;
+            setSA(handlerInput, sa);
+            return handlerInput.responseBuilder
+                .speak(say('De acuerdo. ¿En qué colección quieres guardarla?'))
+                .reprompt('Di el nombre de la colección donde quieres guardar la receta.')
+                .getResponse();
+        }
+
+        // Caso 2: habiamos elegido receta y preguntabamos por la coleccion -> no quiere guardarla -> cerrar.
+        if (sa.awaitingCollection) {
+            clearState(sa);
+            setSA(handlerInput, sa);
+            return handlerInput.responseBuilder
+                .speak(say('De acuerdo, no la guardo. ¡Hasta luego!'))
+                .withShouldEndSession(true)
+                .getResponse();
+        }
+
+        // Caso 3: habia recetas listadas y no quiere elegir ninguna -> cerrar.
+        clearState(sa);
         setSA(handlerInput, sa);
         return handlerInput.responseBuilder
-            .speak('De acuerdo. ¿En qué colección quieres guardarla?')
-            .reprompt('Di el nombre de la colección donde quieres guardar la receta.')
+            .speak(say('De acuerdo, no guardo ninguna receta. ¡Hasta luego!'))
+            .withShouldEndSession(true)
             .getResponse();
     }
 };
@@ -465,7 +497,7 @@ const CancelOrStopIntentHandler = {
         clearState(sa);
         setSA(handlerInput, sa);
         return handlerInput.responseBuilder
-            .speak('De acuerdo, hasta luego.')
+            .speak(say('De acuerdo, hasta luego.'))
             .getResponse();
     }
 };
@@ -477,7 +509,7 @@ const FallbackIntentHandler = {
     },
     handle(handlerInput) {
         return handlerInput.responseBuilder
-            .speak('No te he entendido. ¿Puedes repetirlo?')
+            .speak(say('No te he entendido. ¿Puedes repetirlo?'))
             .reprompt('¿Puedes repetirlo?')
             .getResponse();
     }
@@ -491,7 +523,7 @@ const CatchAllIntentHandler = {
         const intentName = Alexa.getIntentName(handlerInput.requestEnvelope);
         console.error(`Intent sin handler aplicable: ${intentName}`);
         return handlerInput.responseBuilder
-            .speak(`<speak><prosody rate="60%">No sé cómo manejar el intent ${intentName} en este momento.</prosody></speak>`)
+            .speak(say(`No sé cómo manejar el intent ${intentName} en este momento.`))
             .reprompt('¿Qué quieres hacer?')
             .getResponse();
     }
@@ -511,7 +543,7 @@ const ErrorHandler = {
     handle(handlerInput, error) {
         console.error('Error:', error);
         return handlerInput.responseBuilder
-            .speak(`Error: ${error.name}. ${error.message}`)
+            .speak(say(`Error: ${error.name}. ${error.message}`))
             .getResponse();
     }
 };

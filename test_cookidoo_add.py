@@ -35,7 +35,9 @@ async def main(recipe_id: str | None) -> int:
         print("Faltan COOKIDOO_EMAIL / COOKIDOO_PASSWORD en .env")
         return 2
 
-    async with aiohttp.ClientSession() as http:
+    # cookidoo-api >=0.17.1 usa flujo OAuth2 de navegador (cookies cross-domain);
+    # requiere CookieJar(unsafe=True), si no el login no retiene las cookies de sesion.
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
         api = Cookidoo(http, CookidooConfig(
             email=email, password=password, localization=SPAIN_LOCALE))
         print(f"[login] como {email} ...")
